@@ -257,6 +257,15 @@ static NSArray<NSString *> *ApplyDaemonEdit(void)
     errno = 0;
     NSData *data = [NSData dataWithContentsOfFile:kDisabledPlistPath];
     if (!data) { [out addObject:[NSString stringWithFormat:@"DAEMON read failed errno=%d", errno]]; return out; }
+
+    /* keep a byte-exact copy of the original before touching anything */
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *bak = [docs stringByAppendingPathComponent:@"disabled.plist.orig"];
+    BOOL bakOk = [data writeToFile:bak atomically:YES];
+    [out addObject:[NSString stringWithFormat:@"DAEMON backup=%@ bytes=%lu ok=%d",
+        bak, (unsigned long)data.length, bakOk]];
+    if (!bakOk) { [out addObject:@"DAEMON abort: backup failed, refusing to modify"]; return out; }
+
     NSError *err = nil; NSPropertyListFormat fmt = 0;
     id pl = [NSPropertyListSerialization propertyListWithData:data
         options:NSPropertyListMutableContainersAndLeaves format:&fmt error:&err];
@@ -283,8 +292,8 @@ static NSArray<NSString *> *ApplyDaemonEdit(void)
     // 2) restore: remove the entry, write again, confirm
     if ([dict objectForKey:kThermalLabel]) {
         [dict removeObjectForKey:kThermalLabel];
-        NSData *d2 = KdaSerialize(dict, fmt, &e2);
-        if (d2) [out addObject:[NSString stringWithFormat:@"DAEMON restore(remove) -> %@", KdaWritePlist(d2, fmt, out)]];
+        /* restore = write the byte-exact original back (keeps original serialization) */
+        [out addObject:[NSString stringWithFormat:@"DAEMON restore(original bytes) -> %@", KdaWritePlist(data, fmt, out)]];
         NSData *r2 = [NSData dataWithContentsOfFile:kDisabledPlistPath];
         id p2 = r2 ? [NSPropertyListSerialization propertyListWithData:r2 options:NSPropertyListImmutable format:NULL error:NULL] : nil;
         [out addObject:[NSString stringWithFormat:@"DAEMON verify restore: thermal=%@", KdaThermalState(p2)]];
