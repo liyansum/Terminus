@@ -17,6 +17,21 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
 
+      - name: Select Xcode with iOS 27 SDK
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          for X in $(ls -d /Applications/Xcode*.app | sort -V); do
+            sudo xcode-select -s "$X" || continue
+            echo "== $X"
+            xcodebuild -version
+            if xcodebuild -showsdks 2>/dev/null | grep -q 'iphoneos27'; then
+              echo "selected $X"
+              exit 0
+            fi
+          done
+          echo "no Xcode with iOS 27 SDK found"
+          exit 1
+
       - name: Build Terminus (unsigned)
         run: |
           set -o pipefail
