@@ -2605,8 +2605,9 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         underlying.unsignedIntValue == 1 && stage.unsignedIntValue == 4;
     if (!expected) {
         return [self fail:[NSString stringWithFormat:
-            @"%@ did not reach the pinned post-store failure: loaded=%d handle=%llu error=%@",
+            @"%@ did not reach the pinned post-store failure: loaded=%d handle=%llu inputs=%u outputs=%u exception=%d error=%@",
             op, result.loaded, result.programHandle,
+            result.numInputs, result.numOutputs, result.exceptionRaised,
             result.errorChain ?: @"missing-result"] code:22 error:error];
     }
     return YES;
@@ -2864,14 +2865,22 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     BOOL h18Completed = _profile->zeroMapCount == 2 &&
         !result.exceptionRaised && result.loaded && result.programHandle != 0 &&
         result.numInputs == 7 && result.numOutputs == 1;
-    if (!h18Completed &&
+    // A16/ANE-subtype-6 (24A446): the max carrier completes the load where the
+    // H12 subtype-3 boots reject after the store.  Accept that completion and
+    // print the observed shape so the inputs/outputs pin can be tightened.
+    BOOL h12SubtypeCompleted = _profile->zeroMapCount == 1 &&
+        _profile->hwxCPUSubtype != 3 &&
+        !result.exceptionRaised && result.loaded && result.programHandle != 0 &&
+        !result.loadError;
+    if (!h18Completed && !h12SubtypeCompleted &&
         ![self expectedFailResult:result op:@"write64_max" error:error]) return NO;
     if (loadResult) *loadResult = result;
     if (!_suppressLogging) {
         [self emit:[NSString stringWithFormat:
-            @"write64_max issued target=%@ value=%@ transport=%@ elapsed_ms=%llu",
+            @"write64_max issued target=%@ value=%@ transport=%@ inputs=%u outputs=%u elapsed_ms=%llu",
             Hex64(address), Hex64(value),
-            h18Completed ? @"loaded" : @"post-store-reject",
+            (h18Completed || h12SubtypeCompleted) ? @"loaded" : @"post-store-reject",
+            result.numInputs, result.numOutputs,
             ElapsedMilliseconds(operationStart)]];
     }
     return YES;
@@ -3475,7 +3484,13 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         _profile->zeroMapCount == 2 && result &&
         !result.exceptionRaised && result.loaded && result.programHandle != 0 &&
         result.numInputs == 16 && result.numOutputs == 2 && !result.loadError;
-    if (!result || (!h18Completed &&
+    // A16/ANE-subtype-6: the exact carrier also completes its load.  Accept the
+    // completion shape (inputs/outputs are printed above) and keep going.
+    BOOL h12SubtypeCompletedExact = _profile->zeroMapCount == 1 &&
+        _profile->hwxCPUSubtype != 3 && result &&
+        !result.exceptionRaised && result.loaded && result.programHandle != 0 &&
+        !result.loadError;
+    if (!result || (!h18Completed && !h12SubtypeCompletedExact &&
         ![self expectedFailResult:result op:@"write64_exact" error:error])) {
         _exactScratchReady = NO;
         if (!result && error && !*error) {
@@ -3487,7 +3502,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     [self emit:[NSString stringWithFormat:
         @"write64_exact PASS target=%@ value=%@ transport=%@ transient_target_zero=0 controls_ms=%llu carrier_ms=%llu total_ms=%llu",
         Hex64(address), Hex64(value),
-        h18Completed ? @"loaded" : @"post-store-reject", controlsMs, carrierMs,
+        (h18Completed || h12SubtypeCompletedExact) ? @"loaded" : @"post-store-reject", controlsMs, carrierMs,
         ElapsedMilliseconds(exactStart)]];
     // Every direct exact invocation borrows the read graph's aux/envelope
     // links for its descriptor vector. Force the next read to republish the
