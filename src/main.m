@@ -176,6 +176,23 @@ static NSString *KdaWritePlist(NSData *newData, NSPropertyListFormat fmt,
     if (stat(kDisabledPlistPath.UTF8String, &st0) != 0)
         return [NSString stringWithFormat:@"stat before failed errno=%d", errno];
 
+    /* Direct path first: on 27.0.1 this file is frequently mobile-owned
+       (uid 501, mode 755) so O_RDWR works with no uid swap at all. */
+    int direct = open(kDisabledPlistPath.UTF8String, O_RDWR);
+    if (direct >= 0) {
+        ssize_t dw = pwrite(direct, newData.bytes, newData.length, 0);
+        int dte = ftruncate(direct, (off_t)newData.length);
+        int dse = fsync(direct);
+        close(direct);
+        struct stat ds1; memset(&ds1, 0, sizeof ds1);
+        int dok = (stat(kDisabledPlistPath.UTF8String, &ds1) == 0);
+        return [NSString stringWithFormat:
+            @"direct write=%zd/%lu ftruncate=%d fsync=%d after uid=%u gid=%u mode=%o size=%lld",
+            dw, (unsigned long)newData.length, dte, dse,
+            dok ? (unsigned)ds1.st_uid : 999u, dok ? (unsigned)ds1.st_gid : 999u,
+            dok ? (unsigned)(ds1.st_mode & 0777) : 0u, dok ? (long long)ds1.st_size : -1];
+    }
+
     int rfd = open(kDisabledPlistPath.UTF8String, O_RDONLY);
     if (rfd < 0) return [NSString stringWithFormat:@"open RO failed errno=%d", errno];
     uint64_t fsn = KdaFsnodeForFd(rfd, out);
