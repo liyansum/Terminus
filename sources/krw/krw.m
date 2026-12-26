@@ -578,7 +578,8 @@ static BOOL Write64(NSMutableData *data, NSUInteger offset, uint64_t value) {
 
 static BOOL UsesH12NativeReadCarrier(const KRWTargetProfile *profile) {
     return profile && profile->readTemplate &&
-        strcmp(profile->readTemplate, "read_h12_template") == 0;
+        (strcmp(profile->readTemplate, "read_h12_template") == 0 ||
+         strcmp(profile->readTemplate, "read_h12_t237_template") == 0);
 }
 
 static BOOL H12NativeReadCarrierMatchesProfile(

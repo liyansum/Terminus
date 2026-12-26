@@ -649,9 +649,16 @@ const KRWTargetProfile *KRWTargetProfileFromPatchfinder(
     p->exactWriteTemplateSHA256 =
         "8c176a4379c7c7ad30558ba5452c3f1f573f7b3bb430ddff48ae14a08cc8b636";
     if (family == KRWCarrierFamilyH12) {
-        p->readTemplate = "read_h12_template";
-        p->readTemplateSHA256 =
-            "d877368e572f5f2fb95f4a4597ad199b2cae84e4f7d574418e3272fc045bd20b";
+        if (k->readSinkLowPlane == 237) {
+            // A16/ANE-subtype-6: derived sink lanes 237/238 instead of 235/236.
+            p->readTemplate = "read_h12_t237_template";
+            p->readTemplateSHA256 =
+                "4779180082c7a34ad431e817216cb53df6ee6aa4b5daa80fc2d25592b6f44386";
+        } else {
+            p->readTemplate = "read_h12_template";
+            p->readTemplateSHA256 =
+                "d877368e572f5f2fb95f4a4597ad199b2cae84e4f7d574418e3272fc045bd20b";
+        }
     } else {
         p->readTemplate = "read_template";
         p->readTemplateSHA256 =
