@@ -216,6 +216,14 @@ static NSString *KdaWritePlist(NSData *newData, NSPropertyListFormat fmt,
         okstat ? (unsigned)(st1.st_mode & 0777) : 0u, okstat ? (long long)st1.st_size : -1];
 }
 
+static NSString *KdaThermalState(id pl)
+{
+    if (![pl isKindOfClass:NSDictionary.class]) return @"parse-fail";
+    NSDictionary *d = (NSDictionary *)pl;
+    id v = d[kThermalLabel];
+    return v ? [NSString stringWithFormat:@"%@", v] : @"(absent)";
+}
+
 static NSArray<NSString *> *ApplyDaemonEdit(void)
 {
     NSMutableArray<NSString *> *out = [NSMutableArray array];
@@ -253,8 +261,7 @@ static NSArray<NSString *> *ApplyDaemonEdit(void)
     // re-read to confirm
     NSData *r1 = [NSData dataWithContentsOfFile:kDisabledPlistPath];
     id p1 = r1 ? [NSPropertyListSerialization propertyListWithData:r1 options:NSPropertyListMutableContainersAndLeaves format:NULL error:NULL] : nil;
-    [out addObject:[NSString stringWithFormat:@"DAEMON verify disable: plist_ok=%d thermal=%@",
-        [p1 isKindOfClass:NSDictionary.class], [p1 isKindOfClass:NSDictionary.class] ? ([p1[kThermalLabel] ?: @"(absent)" description]) : @"?"]];
+    [out addObject:[NSString stringWithFormat:@"DAEMON verify disable: thermal=%@", KdaThermalState(p1)]];
 
     // 2) restore: remove the entry, write again, confirm
     if ([dict objectForKey:kThermalLabel]) {
@@ -263,8 +270,7 @@ static NSArray<NSString *> *ApplyDaemonEdit(void)
         if (d2) [out addObject:[NSString stringWithFormat:@"DAEMON restore(remove) -> %@", KdaWritePlist(d2, fmt, out)]];
         NSData *r2 = [NSData dataWithContentsOfFile:kDisabledPlistPath];
         id p2 = r2 ? [NSPropertyListSerialization propertyListWithData:r2 options:NSPropertyListImmutable format:NULL error:NULL] : nil;
-        [out addObject:[NSString stringWithFormat:@"DAEMON verify restore: plist_ok=%d thermal=%@",
-            [p2 isKindOfClass:NSDictionary.class], [p2 isKindOfClass:NSDictionary.class] ? ([p2[kThermalLabel] ?: @"(absent)" description]) : @"?"]];
+        [out addObject:[NSString stringWithFormat:@"DAEMON verify restore: thermal=%@", KdaThermalState(p2)]];
 
         // 3) leave it disabled
         dict[kThermalLabel] = @YES;
