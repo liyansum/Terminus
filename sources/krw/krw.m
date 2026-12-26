@@ -3350,7 +3350,11 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     NSUInteger controlCount = 0;
 #define EXACT_CONTROL(a, v) \
     do { controls[controlCount++] = (__typeof__(controls[0])){(a), (v)}; } while (0)
-    if (!h12DirectZero) {
+    // A16/subtype-6: the h12 direct-zero path assumed the value fields were
+    // already zero in scratch.  On this subtype they are not (observed
+    // context+0xd0 echoed back as the written value), so always publish the
+    // requested value explicitly, including zero.
+    {
         EXACT_CONTROL(context + 0xd0, value);
         EXACT_CONTROL(descriptor + 0x70, value);
         if (_profile->exactBindVectorOffset != 0) {
