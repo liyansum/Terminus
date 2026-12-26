@@ -8,6 +8,7 @@
 
 #import "sandbox_token.h"
 #import <errno.h>
+#import <sys/stat.h>
 #import <fcntl.h>
 #import <dirent.h>
 #import <string.h>
@@ -92,6 +93,184 @@ static NSArray<NSString *> *ApplySandboxAccess(void)
     if (rf >= 0) close(rf);
     [out addObject:[NSString stringWithFormat:
         @"SANDBOX read /var/db/timezone/localtime -> fd=%d n=%zd errno=%d", rf, rn, e]];
+    return out;
+}
+
+
+// ---------------------------------------------------------------------------
+// /var/db/com.apple.xpc.launchd/disabled.plist editing.
+// Write path: temporarily set the in-memory apfs_fsnode uid to 501 so the
+// open-time DAC check passes, open O_RDWR, restore the original uid BEFORE
+// the write so the APFS transaction commits with the original owner/mode.
+
+static NSString *const kDisabledPlistPath = @"/var/db/com.apple.xpc.launchd/disabled.plist";
+static NSString *const kThermalLabel = @"com.apple.thermalmonitord";
+
+static BOOL KdaCanon(uint64_t p) { return p >= 0xffffff8000000000ULL && p != ~0ULL; }
+
+static uint64_t KdaSelfProc(void)
+{
+    KRWProcessLayout layout = {0};
+    if (!krw_process_layout(&layout)) return 0;
+    uint64_t slide = krw_info().kernelSlide;
+    uint64_t proc = 0;
+    if (!RootReadPointer(layout.allproc + slide, &proc) || !proc) return 0;
+    int32_t self = getpid();
+    for (unsigned i = 0; proc && i < 8192; i++) {
+        int32_t pid = -1;
+        if (!RootRead(proc + layout.procPidOffset, &pid, sizeof pid)) break;
+        if (pid == self) return proc;
+        uint64_t next = 0;
+        if (!RootReadPointer(proc, &next)) break;
+        proc = next;
+    }
+    return 0;
+}
+
+static uint64_t KdaChase(uint64_t base, uint32_t off)
+{
+    uint64_t v = 0;
+    if (!RootReadPointer(base + off, &v)) return 0;
+    return KdaCanon(v) ? v : 0;
+}
+
+// fd -> proc->p_fd -> filedesc->fd_ofiles -> fileproc->fp_glob
+//    -> fileglob->fg_data (vnode) -> vnode->v_data (apfs_fsnode)
+static uint64_t KdaFsnodeForFd(int fd, NSMutableArray<NSString *> *out)
+{
+    uint64_t proc = KdaSelfProc();
+    if (!proc) { [out addObject:@"DAEMON: self proc not found"]; return 0; }
+    uint64_t fdesc = KdaChase(proc, 0xd0);
+    if (!fdesc) { [out addObject:@"DAEMON: p_fd @0xd0 not a kernel pointer"]; return 0; }
+    uint64_t ofiles = KdaChase(fdesc, 0x28);
+    if (!ofiles) { [out addObject:@"DAEMON: fd_ofiles @0x28 not a kernel pointer"]; return 0; }
+    uint64_t fp = 0;
+    if (!RootReadPointer(ofiles + (uint64_t)fd * 8, &fp) || !KdaCanon(fp)) {
+        [out addObject:@"DAEMON: fileproc slot unreadable"]; return 0;
+    }
+    uint64_t fg = KdaChase(fp, 0x10);
+    if (!fg) { [out addObject:@"DAEMON: fp_glob @0x10 not a pointer"]; return 0; }
+    uint64_t vnode = KdaChase(fg, 0x38);
+    if (!vnode) { [out addObject:@"DAEMON: fg_data @0x38 not a pointer"]; return 0; }
+    uint64_t fsn = KdaChase(vnode, 0xe0);
+    if (!fsn) { [out addObject:@"DAEMON: v_data @0xe0 not a pointer"]; return 0; }
+    [out addObject:[NSString stringWithFormat:
+        @"DAEMON chain fd=%d proc=%@ fdesc=%@ ofiles=%@ fp=%@ fg=%@ vnode=%@ fsnode=%@",
+        fd, RootHex(proc), RootHex(fdesc), RootHex(ofiles), RootHex(fp), RootHex(fg),
+        RootHex(vnode), RootHex(fsn)]];
+    return fsn;
+}
+
+static NSData *KdaSerialize(NSDictionary *dict, NSPropertyListFormat fmt, NSError **err)
+{
+    return [NSPropertyListSerialization dataWithPropertyList:dict format:fmt options:0 error:err];
+}
+
+// Rewrites the plist in place through an fd that was opened after a temporary
+// uid swap on the in-memory apfs_fsnode (restored before any byte is written).
+static NSString *KdaWritePlist(NSData *newData, NSPropertyListFormat fmt,
+                               NSMutableArray<NSString *> *out)
+{
+    (void)fmt;
+    struct stat st0; memset(&st0, 0, sizeof st0);
+    if (stat(kDisabledPlistPath.UTF8String, &st0) != 0)
+        return [NSString stringWithFormat:@"stat before failed errno=%d", errno];
+
+    int rfd = open(kDisabledPlistPath.UTF8String, O_RDONLY);
+    if (rfd < 0) return [NSString stringWithFormat:@"open RO failed errno=%d", errno];
+    uint64_t fsn = KdaFsnodeForFd(rfd, out);
+    if (!fsn) { close(rfd); return @"fsnode walk failed"; }
+
+    uint32_t kuid = ~0u; uint16_t kmode = 0;
+    RootRead(fsn + 0x80, &kuid, 4);
+    RootRead(fsn + 0x88, &kmode, 2);
+    if (kuid != (uint32_t)st0.st_uid) {
+        close(rfd);
+        return [NSString stringWithFormat:@"layout guard failed: fsnode uid=%u stat=%u",
+                kuid, (unsigned)st0.st_uid];
+    }
+    uint32_t tmpUid = 501;
+    int wr = krw_kwritebuf(fsn + 0x80, &tmpUid, 4);
+    if (wr != KRWStatusOK) { close(rfd); return [NSString stringWithFormat:@"uid swap write failed %d", wr]; }
+
+    int wfd = open(kDisabledPlistPath.UTF8String, O_RDWR);
+
+    uint32_t origUid = (uint32_t)st0.st_uid;
+    int rr = krw_kwritebuf(fsn + 0x80, &origUid, 4);
+
+    if (wfd < 0) {
+        close(rfd);
+        return [NSString stringWithFormat:@"open RW failed errno=%d (uid restore=%d)", errno, rr];
+    }
+    ssize_t w = pwrite(wfd, newData.bytes, newData.length, 0);
+    int te = ftruncate(wfd, (off_t)newData.length);
+    int se = fsync(wfd);
+    close(wfd); close(rfd);
+
+    struct stat st1; memset(&st1, 0, sizeof st1);
+    int okstat = (stat(kDisabledPlistPath.UTF8String, &st1) == 0);
+    return [NSString stringWithFormat:
+        @"write=%zd/%lu ftruncate=%d fsync=%d uid_restore=%d after uid=%u gid=%u mode=%o size=%lld",
+        w, (unsigned long)newData.length, te, se, rr,
+        okstat ? (unsigned)st1.st_uid : 999u, okstat ? (unsigned)st1.st_gid : 999u,
+        okstat ? (unsigned)(st1.st_mode & 0777) : 0u, okstat ? (long long)st1.st_size : -1];
+}
+
+static NSArray<NSString *> *ApplyDaemonEdit(void)
+{
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+
+    struct stat st; memset(&st, 0, sizeof st);
+    errno = 0;
+    if (stat(kDisabledPlistPath.UTF8String, &st) != 0) {
+        [out addObject:[NSString stringWithFormat:@"DAEMON stat failed errno=%d (%s)", errno, strerror(errno)]];
+        return out;
+    }
+    [out addObject:[NSString stringWithFormat:@"DAEMON file uid=%u gid=%u mode=%o size=%lld",
+        (unsigned)st.st_uid, (unsigned)st.st_gid, (unsigned)(st.st_mode & 07777), (long long)st.st_size]];
+
+    errno = 0;
+    NSData *data = [NSData dataWithContentsOfFile:kDisabledPlistPath];
+    if (!data) { [out addObject:[NSString stringWithFormat:@"DAEMON read failed errno=%d", errno]]; return out; }
+    NSError *err = nil; NSPropertyListFormat fmt = 0;
+    id pl = [NSPropertyListSerialization propertyListWithData:data
+        options:NSPropertyListMutableContainersAndLeaves format:&fmt error:&err];
+    if (![pl isKindOfClass:NSMutableDictionary.class]) {
+        [out addObject:[NSString stringWithFormat:@"DAEMON plist parse failed: %@", err.localizedDescription ?: @"?"]];
+        return out;
+    }
+    NSMutableDictionary *dict = pl;
+    [out addObject:[NSString stringWithFormat:@"DAEMON entries=%lu format=%ld thermal_before=%@",
+        (unsigned long)dict.count, (long)fmt,
+        dict[kThermalLabel] ? [NSString stringWithFormat:@"%@", dict[kThermalLabel]] : @"(absent)"]];
+
+    // 1) disable: add/true the entry
+    dict[kThermalLabel] = @YES;
+    NSError *e2 = nil; NSData *d1 = KdaSerialize(dict, fmt, &e2);
+    if (!d1) { [out addObject:[NSString stringWithFormat:@"DAEMON serialize(disable) failed: %@", e2]]; return out; }
+    [out addObject:[NSString stringWithFormat:@"DAEMON disable -> %@", KdaWritePlist(d1, fmt, out)]];
+
+    // re-read to confirm
+    NSData *r1 = [NSData dataWithContentsOfFile:kDisabledPlistPath];
+    id p1 = r1 ? [NSPropertyListSerialization propertyListWithData:r1 options:NSPropertyListMutableContainersAndLeaves format:NULL error:NULL] : nil;
+    [out addObject:[NSString stringWithFormat:@"DAEMON verify disable: plist_ok=%d thermal=%@",
+        [p1 isKindOfClass:NSDictionary.class], [p1 isKindOfClass:NSDictionary.class] ? ([p1[kThermalLabel] ?: @"(absent)" description]) : @"?"]];
+
+    // 2) restore: remove the entry, write again, confirm
+    if ([dict objectForKey:kThermalLabel]) {
+        [dict removeObjectForKey:kThermalLabel];
+        NSData *d2 = KdaSerialize(dict, fmt, &e2);
+        if (d2) [out addObject:[NSString stringWithFormat:@"DAEMON restore(remove) -> %@", KdaWritePlist(d2, fmt, out)]];
+        NSData *r2 = [NSData dataWithContentsOfFile:kDisabledPlistPath];
+        id p2 = r2 ? [NSPropertyListSerialization propertyListWithData:r2 options:NSPropertyListImmutable format:NULL error:NULL] : nil;
+        [out addObject:[NSString stringWithFormat:@"DAEMON verify restore: plist_ok=%d thermal=%@",
+            [p2 isKindOfClass:NSDictionary.class], [p2 isKindOfClass:NSDictionary.class] ? ([p2[kThermalLabel] ?: @"(absent)" description]) : @"?"]];
+
+        // 3) leave it disabled
+        dict[kThermalLabel] = @YES;
+        NSData *d3 = KdaSerialize(dict, fmt, &e2);
+        if (d3) [out addObject:[NSString stringWithFormat:@"DAEMON final disable -> %@", KdaWritePlist(d3, fmt, out)]];
+    }
     return out;
 }
 
@@ -491,6 +670,8 @@ static NSString *SystemValue(const char *name)
             info.kernelBase, info.kernelSlide, info.capabilities]];
         [self appendStage:@"3/3  sandbox"];
         for (NSString *line in ApplySandboxAccess()) [self append:line];
+        [self appendStage:@"4/4  daemon"];
+        for (NSString *line in ApplyDaemonEdit()) [self append:line];
         [self finish:KRWStatusOK];
     });
 }
