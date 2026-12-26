@@ -63,11 +63,11 @@ static BOOL Fail(SandboxWalk *walk, NSString *format, ...) {
     return NO;
 }
 
-// Kernel data pointers carry a PAC signature in bits 63:60 and 55:47. Bits
-// 59:56 are the MTE logical tag of the allocation and must reach the kernel
-// copy unchanged: a canonical-looking pointer with the wrong tag faults.
+// Use the CPU's address-width/tag configuration, not a fixed PAC bit mask.
 static uint64_t Strip(uint64_t pointer) {
-    return pointer ? (pointer | 0xf0ff800000000000ULL) : 0;
+    register uint64_t address __asm__("x0") = pointer;
+    __asm__(".long 0xdac147e0" : "+r"(address)); // XPACD X0, also in arm64 builds.
+    return address;
 }
 
 static BOOL IsKernelPointer(uint64_t pointer) {

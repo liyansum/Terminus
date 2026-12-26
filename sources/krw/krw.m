@@ -576,10 +576,11 @@ static BOOL Write64(NSMutableData *data, NSUInteger offset, uint64_t value) {
     return YES;
 }
 
+static const uint32_t kH12NativeReadSinkLowPlane = 235;
+
 static BOOL UsesH12NativeReadCarrier(const KRWTargetProfile *profile) {
     return profile && profile->readTemplate &&
-        (strcmp(profile->readTemplate, "read_h12_template") == 0 ||
-         strcmp(profile->readTemplate, "read_h12_t237_template") == 0);
+        strcmp(profile->readTemplate, "read_h12_template") == 0;
 }
 
 static BOOL H12NativeReadCarrierMatchesProfile(
@@ -587,9 +588,19 @@ static BOOL H12NativeReadCarrierMatchesProfile(
     const KRWTargetProfile *profile,
     const KRWHWXNativeReadLayout *layout) {
     if (!profile || !layout || !layout->vectorCapacityRecords) return NO;
+    // The carrier ships with the 27.2 sink lane (saved x27, planes 235/236).
+    // 27.0.x keeps the result object in x26 instead (237/238); the patch step
+    // rewrites the two sink records, so the template itself is always matched
+    // against its native planes and the profile only has to name a lane the
+    // patch step knows.
+    if ((profile->readSinkLowPlane != kH12NativeReadSinkLowPlane &&
+         profile->readSinkLowPlane != 237) ||
+        profile->readSinkHighPlane != profile->readSinkLowPlane + 1) {
+        return NO;
+    }
     const uint32_t expectedPlanes[KRWHWXNativeReadMapCount] = {
-        profile->readSinkLowPlane, 251,
-        profile->readSinkHighPlane, 252,
+        kH12NativeReadSinkLowPlane, 251,
+        kH12NativeReadSinkLowPlane + 1, 252,
     };
     uint32_t groupSymbol = 0;
     for (NSUInteger index = 0;
@@ -830,7 +841,6 @@ static BOOL RelayBytesEqual(NSData *left, NSData *right,
     uint64_t _readContextEnvelope;
     BOOL _bootstrapRestoreOnly;
     BOOL _allowCompletedExactLoad;
-    BOOL _ackDiagDumped;
     BOOL _readPrimeOnly;
     BOOL _diagnosticReadPoison;
     BOOL _kaslrOnly;
@@ -1156,9 +1166,16 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         id value = ((id (*)(id, SEL))implementation)(info, selector);
         NSString *text = [value isKindOfClass:NSString.class] ?
             [value lowercaseString] : nil;
+        // Same table the driver's initializeANESoCConfig uses to turn the
+        // device tree's ane-type into the HWX cpusubtype; the "g" variants
+        // (M-series) share their base generation's subtype.
         NSDictionary<NSString *, NSNumber *> *known = @{
-            @"h12": @3, @"h16": @7, @"h17": @9, @"h18": @11,
+            @"h12": @3, @"h13": @4, @"h14": @5, @"h15": @6, @"h16": @7,
+            @"h17": @9, @"h18": @10, @"h19": @11,
         };
+        if (text.length > 3 && [text hasSuffix:@"g"]) {
+            text = [text substringToIndex:text.length - 1];
+        }
         subtype = known[text ?: @""].unsignedIntValue;
     }
     return subtype;
@@ -1551,9 +1568,11 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     if (!_zeroTemplate) return NO;
     NSString *layoutError = nil;
     if (UsesH12NativeReadCarrier(_profile)) {
+        // Locate the records by the planes the template was compiled with;
+        // the profile's sink lane is applied when the carrier is patched.
         const uint32_t requiredPlanes[KRWHWXNativeReadMapCount] = {
-            _profile->readSinkLowPlane, 251,
-            _profile->readSinkHighPlane, 252,
+            kH12NativeReadSinkLowPlane, 251,
+            kH12NativeReadSinkLowPlane + 1, 252,
         };
         if (!KRWHWXResolveNativeReadLayout(
                 _readTemplate, requiredPlanes, &_nativeReadLayout,
@@ -2606,9 +2625,8 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         underlying.unsignedIntValue == 1 && stage.unsignedIntValue == 4;
     if (!expected) {
         return [self fail:[NSString stringWithFormat:
-            @"%@ did not reach the pinned post-store failure: loaded=%d handle=%llu inputs=%u outputs=%u exception=%d error=%@",
+            @"%@ did not reach the pinned post-store failure: loaded=%d handle=%llu error=%@",
             op, result.loaded, result.programHandle,
-            result.numInputs, result.numOutputs, result.exceptionRaised,
             result.errorChain ?: @"missing-result"] code:22 error:error];
     }
     return YES;
@@ -2769,7 +2787,9 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     // returns a live program after processing the malicious PlanarMap pair.
     // Pin that completion shape as tightly as the legacy post-store reject:
     // the exact H12 carrier has eight inputs and one output.
-    BOOL h12Completed = _profile->hwxCPUSubtype == 3 &&
+    // This is a property of the carrier, not of the chip: every
+    // AppleH11ANEInterface device loads it retargeted to its own subtype.
+    BOOL h12Completed = UsesH12NativeReadCarrier(_profile) &&
         _profile->zeroMapCount == 1 && !result.exceptionRaised &&
         result.loaded && result.programHandle != 0 &&
         result.numInputs == 8 && result.numOutputs == 1 && !result.loadError;
@@ -2866,22 +2886,14 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     BOOL h18Completed = _profile->zeroMapCount == 2 &&
         !result.exceptionRaised && result.loaded && result.programHandle != 0 &&
         result.numInputs == 7 && result.numOutputs == 1;
-    // A16/ANE-subtype-6 (24A446): the max carrier completes the load where the
-    // H12 subtype-3 boots reject after the store.  Accept that completion and
-    // print the observed shape so the inputs/outputs pin can be tightened.
-    BOOL h12SubtypeCompleted = _profile->zeroMapCount == 1 &&
-        _profile->hwxCPUSubtype != 3 &&
-        !result.exceptionRaised && result.loaded && result.programHandle != 0 &&
-        !result.loadError;
-    if (!h18Completed && !h12SubtypeCompleted &&
+    if (!h18Completed &&
         ![self expectedFailResult:result op:@"write64_max" error:error]) return NO;
     if (loadResult) *loadResult = result;
     if (!_suppressLogging) {
         [self emit:[NSString stringWithFormat:
-            @"write64_max issued target=%@ value=%@ transport=%@ inputs=%u outputs=%u elapsed_ms=%llu",
+            @"write64_max issued target=%@ value=%@ transport=%@ elapsed_ms=%llu",
             Hex64(address), Hex64(value),
-            (h18Completed || h12SubtypeCompleted) ? @"loaded" : @"post-store-reject",
-            result.numInputs, result.numOutputs,
+            h18Completed ? @"loaded" : @"post-store-reject",
             ElapsedMilliseconds(operationStart)]];
     }
     return YES;
@@ -3350,11 +3362,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     NSUInteger controlCount = 0;
 #define EXACT_CONTROL(a, v) \
     do { controls[controlCount++] = (__typeof__(controls[0])){(a), (v)}; } while (0)
-    // A16/subtype-6: the h12 direct-zero path assumed the value fields were
-    // already zero in scratch.  On this subtype they are not (observed
-    // context+0xd0 echoed back as the written value), so always publish the
-    // requested value explicitly, including zero.
-    {
+    if (!h12DirectZero) {
         EXACT_CONTROL(context + 0xd0, value);
         EXACT_CONTROL(descriptor + 0x70, value);
         if (_profile->exactBindVectorOffset != 0) {
@@ -3489,13 +3497,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         _profile->zeroMapCount == 2 && result &&
         !result.exceptionRaised && result.loaded && result.programHandle != 0 &&
         result.numInputs == 16 && result.numOutputs == 2 && !result.loadError;
-    // A16/ANE-subtype-6: the exact carrier also completes its load.  Accept the
-    // completion shape (inputs/outputs are printed above) and keep going.
-    BOOL h12SubtypeCompletedExact = _profile->zeroMapCount == 1 &&
-        _profile->hwxCPUSubtype != 3 && result &&
-        !result.exceptionRaised && result.loaded && result.programHandle != 0 &&
-        !result.loadError;
-    if (!result || (!h18Completed && !h12SubtypeCompletedExact &&
+    if (!result || (!h18Completed &&
         ![self expectedFailResult:result op:@"write64_exact" error:error])) {
         _exactScratchReady = NO;
         if (!result && error && !*error) {
@@ -3507,7 +3509,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     [self emit:[NSString stringWithFormat:
         @"write64_exact PASS target=%@ value=%@ transport=%@ transient_target_zero=0 controls_ms=%llu carrier_ms=%llu total_ms=%llu",
         Hex64(address), Hex64(value),
-        (h18Completed || h12SubtypeCompletedExact) ? @"loaded" : @"post-store-reject", controlsMs, carrierMs,
+        h18Completed ? @"loaded" : @"post-store-reject", controlsMs, carrierMs,
         ElapsedMilliseconds(exactStart)]];
     // Every direct exact invocation borrows the read graph's aux/envelope
     // links for its descriptor vector. Force the next read to republish the
@@ -3776,8 +3778,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     uint32_t readContextLowPlane = 251;
     uint32_t readContextHighPlane = readContextLowPlane + 1;
     if (readSinkHighPlane != readSinkLowPlane + 1 ||
-        (h12NativeReadCarrier ? readSinkLowPlane != 235 :
-         (readSinkLowPlane != 235 && readSinkLowPlane != 237))) {
+        (readSinkLowPlane != 235 && readSinkLowPlane != 237)) {
         return [self fail:@"profile read sink planes are unsupported"
                          code:34 error:error];
     }
@@ -4535,58 +4536,11 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         _bulkReadBufferedLogging = YES;
     }
 
-    // ZEROPROBE: does zero64AtAddress actually clear a cache-buffer qword on
-    // this ANE subtype?  The ack cache is frozen (rate limited) so
-    // HostStatisticsFill reflects the buffer it is pointed at.
-    BOOL zero64Usable = NO;
-    BOOL exactZeroUsable = NO;
-    {
-        uint32_t pw[HOST_VM_INFO64_COUNT];
-        mach_msg_type_number_t pc = 0;
-        uint64_t probeAddr = ackOriginalData + ackWindowSize - 8;
-        uint64_t pb = 0, pmax = 0, pzero = 0, pexact = 0;
-        NSError *pe = nil;
-        memset(pw, 0, sizeof(pw));
-        HostStatisticsFill(_profile->bulkReadAckFlavor, _profile->bulkReadAckCount, 1, pw, &pc);
-        memcpy(&pb, (const uint8_t *)pw + ackWindowSize - 8, 8);
-        [self write64MaxAtAddress:probeAddr value:UINT64_MAX error:&pe];
-        memset(pw, 0, sizeof(pw));
-        HostStatisticsFill(_profile->bulkReadAckFlavor, _profile->bulkReadAckCount, 1, pw, &pc);
-        memcpy(&pmax, (const uint8_t *)pw + ackWindowSize - 8, 8);
-        [self zero64AtAddress:probeAddr error:&pe];
-        memset(pw, 0, sizeof(pw));
-        HostStatisticsFill(_profile->bulkReadAckFlavor, _profile->bulkReadAckCount, 1, pw, &pc);
-        memcpy(&pzero, (const uint8_t *)pw + ackWindowSize - 8, 8);
-        // v9: do NOT consume the exact write on a probe.  The subtype-6 exact
-        // carrier is one-shot per boot: after one invocation the log-vector
-        // current cursor stays at its end (zero64 cannot clear it on A16), and
-        // a second invocation makes aned kfree() the forged end pointer
-        // (panic kfree: addr scratch+0x2a00).  v8 already proved exact-zero
-        // works (it proceeded to the second invocation and died there).
-        pexact = 0;
-        [self write64MaxAtAddress:probeAddr value:UINT64_MAX error:&pe];
-        zero64Usable = (pmax == UINT64_MAX && pzero == 0);
-        exactZeroUsable = (pmax == UINT64_MAX);
-        [self emit:[NSString stringWithFormat:
-            @"ZEROPROBE base=%@ max=%@ zero64=%@ exact0=%@ zero64_ok=%d exact0_ok=%d (exact probe skipped, one-shot)",
-            Hex64(pb), Hex64(pmax), Hex64(pzero), Hex64(pexact),
-            zero64Usable, exactZeroUsable]];
-    }
-
     _bulkReadAckPointerUncertain = YES;
     KRWModelLoadResult *ackZeroResult = nil;
     KRWModelLoadResult *ackMaxResult = nil;
     BOOL redirected = NO;
-    const BOOL useExactZero = exactZeroUsable && !zero64Usable;
     if (UsesComposedExactWrite(_profile) && _profile->zeroMapCount == 1) {
-        if (useExactZero) {
-            BOOL z = [self write64ExactAtAddress:ackControl + 0x18
-                                           value:0 error:&ackError];
-            redirected = z && [self write64MaxAtAddress:ackControl + 0x18
-                                                  value:primaryPointerField
-                                                  error:&ackError];
-            if (z) [self emit:@"KBULK REDIRECT route=exact-zero+max"];
-        } else {
         // H12's carrier returns only after both stores are visible, so its
         // successful zero load can be released as soon as the cache confirms
         // the final pointer.
@@ -4595,7 +4549,6 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                                       zeroLoadResult:&ackZeroResult
                                        maxLoadResult:&ackMaxResult
                                                error:&ackError];
-        }
     } else {
         // H18 must retain its bounded settle here: this cache cannot safely
         // observe its own temporarily zero pointer. iPad uses direct exact.
@@ -4609,38 +4562,6 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         _bulkReadAckPointerUncertain = NO;
         redirected = [self copyBulkReadAcknowledgedPointer:&observedPointer
                                                      error:&ackError];
-        if (redirected && observedPointer != originalData) {
-            // A16 passive carrier: retry the same pointer field with the exact
-            // write template before concluding the redirect did not take.
-            NSError *exactAckError = nil;
-            BOOL retryOk = NO;
-            if (useExactZero) {
-                // One-shot exact carrier: a second exact invocation panics in
-                // aned (vector full -> kfree(end pointer)).  Do not retry.
-                exactAckError = [NSError errorWithDomain:KRWErrorDomain
-                    code:85 userInfo:@{NSLocalizedDescriptionKey:
-                        @"exact retry skipped (one-shot carrier)"}];
-                retryOk = NO;
-            } else {
-                retryOk = [self write64ExactAtAddress:ackControl + 0x18
-                                                value:primaryPointerField
-                                                error:&exactAckError];
-            }
-            if (retryOk) {
-                uint64_t afterExact = 0;
-                if ([self copyBulkReadAcknowledgedPointer:&afterExact
-                                                     error:&ackError]) {
-                    [self emit:[NSString stringWithFormat:
-                        @"KBULK ACKDIAG exact write observed=%@",
-                        Hex64(afterExact)]];
-                    observedPointer = afterExact;
-                }
-            } else {
-                [self emit:[NSString stringWithFormat:
-                    @"KBULK ACKDIAG exact write failed: %@",
-                    exactAckError.localizedDescription ?: @"unknown"]];
-            }
-        }
         if (redirected && observedPointer != originalData) {
             // A previously interrupted session (or a different kernel state)
             // can leave the primary cache pointed somewhere other than the
@@ -4767,16 +4688,6 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     }
     uint64_t observed = 0;
     memcpy(&observed, snapshot.bytes, sizeof(observed));
-    if (!_ackDiagDumped && snapshot.length >= 32) {
-        _ackDiagDumped = YES;
-        uint64_t q1 = 0, q2 = 0, q3 = 0;
-        memcpy(&q1, (const uint8_t *)snapshot.bytes + 8, 8);
-        memcpy(&q2, (const uint8_t *)snapshot.bytes + 16, 8);
-        memcpy(&q3, (const uint8_t *)snapshot.bytes + 24, 8);
-        [self emit:[NSString stringWithFormat:
-            @"KBULK ACKDIAG q0=%@ q1=%@ q2=%@ q3=%@",
-            Hex64(observed), Hex64(q1), Hex64(q2), Hex64(q3)]];
-    }
     if (value) *value = observed;
     return YES;
 }
@@ -5082,7 +4993,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     KRWModelLoadResult *maxResult = nil;
     NSString *route = nil;
     BOOL issued = NO;
-    const BOOL h12DirectZero = _profile->hwxCPUSubtype == 3 &&
+    const BOOL h12DirectZero = UsesH12NativeReadCarrier(_profile) &&
         _profile->zeroMapCount == 1 && value == 0;
     if (h12DirectZero) {
         // H12's native zero carrier can publish parser residue after the
@@ -5125,7 +5036,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     KRWModelLoadResult *rollbackZero = nil;
     KRWModelLoadResult *rollbackMax = nil;
     BOOL rollbackIssued = NO;
-    const BOOL h12RollbackZero = _profile->hwxCPUSubtype == 3 &&
+    const BOOL h12RollbackZero = UsesH12NativeReadCarrier(_profile) &&
         _profile->zeroMapCount == 1 && baseline == 0;
     if (h12RollbackZero) {
         rollbackIssued = [self write64AtAddress:address value:baseline
