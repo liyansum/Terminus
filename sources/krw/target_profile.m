@@ -559,6 +559,17 @@ static const KRWTargetProfile kProfiles[] = {
         .hostVMInfo64ControlBase = 0xfffffff00aca00f0ULL,
         .hostVMInfo64DataBase = 0xfffffff00ad2d650ULL,
         .hostVMInfo64Size = 0x1a0,
+        // Bulk trace caches sit at the same fixed offsets from the host VM
+        // info64 pair as on every other profiled build (control+0x28/+0xf0,
+        // data+0x1a0/+0x29c; flavor-3 count-4 primary, flavor-5 count-12 ack).
+        .bulkReadControlBase = 0xfffffff00aca01e0ULL,
+        .bulkReadDataBase = 0xfffffff00ad2d8ecULL,
+        .bulkReadFlavor = 3,
+        .bulkReadCount = 4,
+        .bulkReadAckControlBase = 0xfffffff00aca0118ULL,
+        .bulkReadAckDataBase = 0xfffffff00ad2d7f0ULL,
+        .bulkReadAckFlavor = 5,
+        .bulkReadAckCount = 12,
         .readPostObjectLinkOffset = 0,
         .readSinkLowPlane = 235,
         .readSinkHighPlane = 236,
