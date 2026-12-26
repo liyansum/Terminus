@@ -31,6 +31,17 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)checkpointBatchedJournal;
 - (void)endBatchedJournal;
 - (void)setStopReadRetriesAfterObservedStore:(BOOL)enabled;
+// Evidence-based alternative to the flag above. When a `read-` carrier
+// attempt returns a retryable ANE error, the probe is asked whether the
+// carrier's store already reached its sink. A YES ends the retry loop: the
+// read is complete and another attempt would only replay the malformed
+// graph. A NO (or no probe) keeps the bounded retries.
+@property(atomic, copy, nullable) BOOL (^readStoreObservedProbe)(void);
+// Delay before an unobserved loaded program is unloaded. The default is the
+// conservative 1500 ms visibility bound; zero unloads as soon as the load
+// returns and is only valid once stores were measured to be synchronous.
+- (void)setUnloadDelayMilliseconds:(NSUInteger)milliseconds;
+- (NSUInteger)unloadDelayMilliseconds;
 - (BOOL)drainPendingUnloadsWithTimeout:(NSTimeInterval)timeout
                                  error:(NSError **)error;
 

@@ -257,6 +257,14 @@ int krw_init(krw_log_block_t logger) {
     }
 }
 
+BOOL krw_process_layout(KRWProcessLayout *layout) {
+    NSRecursiveLock *lock = GlobalLock();
+    [lock lock];
+    BOOL found = gContext && [gContext copyProcessLayout:layout];
+    [lock unlock];
+    return found;
+}
+
 int krw_deinit(void) {
     NSRecursiveLock *lock = GlobalLock();
     [lock lock];

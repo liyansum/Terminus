@@ -1,6 +1,7 @@
 #import "krw_internal.h"
 
 #import "kaslr_slide.h"
+#import "kpf.h"
 #import "grabkernel.h"
 #import "hwx_layout.h"
 #import "libkrw_conformance.h"
@@ -8,10 +9,12 @@
 #import "target_profile.h"
 
 #import <CommonCrypto/CommonDigest.h>
+#import <dlfcn.h>
 #import <errno.h>
 #import <fcntl.h>
 #import <limits.h>
 #import <mach/mach.h>
+#import <mach-o/getsect.h>
 #import <mach/mach_host.h>
 #import <mach/mach_time.h>
 #import <sys/socket.h>
@@ -233,6 +236,22 @@ static const KRWSocketTarget *SocketTargetForProfile(
     return NULL;
 }
 
+// "read_template" -> section __HWX,__read of the image this code lives in.
+static NSData *KRWEmbeddedTemplate(NSString *name) {
+    Dl_info info;
+    if (!dladdr((const void *)&KRWEmbeddedTemplate, &info) || !info.dli_fbase) {
+        return nil;
+    }
+    NSString *section = [@"__" stringByAppendingString:
+        [name stringByReplacingOccurrencesOfString:@"_template"
+                                        withString:@""]];
+    unsigned long size = 0;
+    const uint8_t *bytes = getsectiondata(
+        (const struct mach_header_64 *)info.dli_fbase, "__HWX",
+        section.UTF8String, &size);
+    return bytes && size ? [NSData dataWithBytes:bytes length:size] : nil;
+}
+
 static NSString *Hex64(uint64_t value) {
     return [NSString stringWithFormat:@"0x%016llx", value];
 }
@@ -245,6 +264,15 @@ static BOOL UsesComposedExactWrite(const KRWTargetProfile *profile) {
 static NSString *ComposedExactWriteRoute(const KRWTargetProfile *profile) {
     return profile && profile->zeroMapCount == 2 ?
         @"h18_zero_max" : @"h12_zero_max";
+}
+
+static uint64_t ElapsedNanoseconds(uint64_t startTicks) {
+    if (!startTicks) return 0;
+    mach_timebase_info_data_t timebase;
+    mach_timebase_info(&timebase);
+    __uint128_t nanoseconds = (__uint128_t)(mach_absolute_time() - startTicks) *
+        timebase.numer / timebase.denom;
+    return (uint64_t)nanoseconds;
 }
 
 static uint64_t ElapsedMilliseconds(uint64_t startTicks) {
@@ -787,6 +815,15 @@ static BOOL RelayBytesEqual(NSData *left, NSData *right,
     NSUInteger _exactScratchNextIndex;
     NSUInteger _maxWriteValueSlotMask;
     NSUInteger _h18ZeroDescriptorTypes[2];
+    // Store-visibility calibration: measured on the running device through
+    // a frozen host_statistics64 cache instead of assuming the worst case.
+    BOOL _storeVisibilityCalibrated;
+    BOOL _storeCalibrationAttempted;
+    BOOL _storesAreSynchronous;
+    uint64_t _storeVisibilityMicroseconds;
+    BOOL _profileIsDerived;
+    KPFResult _patchfinder;
+    BOOL _havePatchfinder;
     BOOL _zeroRedirectScratchReady;
     BOOL _readContextReady;
     uint64_t _readContextEnvelope;
@@ -841,6 +878,12 @@ static BOOL RelayBytesEqual(NSData *left, NSData *right,
 @property(nonatomic, readonly, copy) NSString *profileIdentifier;
 - (void)recordAPIEvent:(NSString *)line;
 - (void)emit:(NSString *)line;
+- (void)settleAsyncStores:(useconds_t)milliseconds label:(NSString *)label;
+- (void)calibrateStoreVisibilityWithFrozenFlavor:(host_flavor_t)flavor
+                                           count:(mach_msg_type_number_t)count
+                                     dataAddress:(uint64_t)dataAddress
+                                          frozen:(NSData *)frozen;
+- (void)calibrateStoreVisibilityStandalone;
 - (BOOL)flushTranscriptDurably;
 - (BOOL)teardownWithError:(NSError **)error;
 - (BOOL)cleanReadAtAddress:(uint64_t)address
@@ -1008,6 +1051,12 @@ static void KSLideLogToContext(void *opaque, const char *message) {
 }
 
 - (BOOL)prefersBulkProof {
+    // Patchfinder-derived profiles carry both acknowledged cache slots, so
+    // their conformance run uses the fast session instead of one sealed
+    // carrier round trip per qword. `--sealed-proof` keeps the slow suite.
+    if (_profileIsDerived && _profile->bulkReadControlBase != 0 &&
+        ![NSProcessInfo.processInfo.arguments
+            containsObject:@"--sealed-proof"]) return YES;
     return UsesH12NativeReadCarrier(_profile);
 }
 
@@ -1025,6 +1074,254 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     return [documents URLByAppendingPathComponent:@"krw-slide-cache.plist"];
 }
 
+#pragma mark - Patchfinder profile
+
+- (NSString *)targetIdentifier {
+    if (_profile) return KRWTargetProfileName(_profile);
+    return KRWTargetIdentifier(SysctlString("hw.machine") ?: @"",
+                               SysctlString("kern.osversion") ?: @"");
+}
+
+- (BOOL)copyProcessLayout:(KRWProcessLayout *)layout {
+    if (!layout || !_havePatchfinder || !_patchfinder.allproc ||
+        !_patchfinder.procROOffset || !_patchfinder.credLabelOffset) return NO;
+    layout->allproc = _patchfinder.allproc;
+    layout->procPidOffset = _patchfinder.procPidOffset;
+    layout->procROOffset = _patchfinder.procROOffset;
+    layout->procROCredOffset = _patchfinder.procROCredOffset;
+    layout->credLabelOffset = _patchfinder.credLabelOffset;
+    layout->labelSandboxOffset = _patchfinder.labelSandboxOffset;
+    return YES;
+}
+
+- (NSURL *)patchfinderCacheURL {
+    NSURL *caches = [[[NSFileManager defaultManager]
+        URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask]
+        firstObject];
+    return [caches URLByAppendingPathComponent:@"krw-kpf-cache.plist"];
+}
+
+// The HWX cpusubtype the driver compares against, as published by the ANE
+// service. Arguments and the framework are fallbacks for restricted
+// registries.
+- (uint32_t)aneCPUSubtype {
+    uint64_t parsed = 0;
+    NSString *argument = ArgumentValue(NSProcessInfo.processInfo.arguments,
+                                       @"--ane-subtype=");
+    if (ParseUInt64(argument, &parsed) && parsed > 0 && parsed < 256) {
+        return (uint32_t)parsed;
+    }
+
+    uint32_t subtype = 0;
+    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",
+                         RTLD_LAZY);
+    if (iokit) {
+        typedef CFMutableDictionaryRef (*MatchingFn)(const char *);
+        typedef uint32_t (*GetServiceFn)(uint32_t, CFDictionaryRef);
+        typedef CFTypeRef (*CreatePropertyFn)(uint32_t, CFStringRef,
+                                              CFAllocatorRef, uint32_t);
+        typedef int (*ReleaseFn)(uint32_t);
+        MatchingFn matching = (MatchingFn)dlsym(iokit, "IOServiceMatching");
+        GetServiceFn getService =
+            (GetServiceFn)dlsym(iokit, "IOServiceGetMatchingService");
+        CreatePropertyFn createProperty =
+            (CreatePropertyFn)dlsym(iokit, "IORegistryEntryCreateCFProperty");
+        ReleaseFn release = (ReleaseFn)dlsym(iokit, "IOObjectRelease");
+        if (matching && getService && createProperty && release) {
+            uint32_t service = getService(0, matching("H11ANEIn"));
+            if (service) {
+                NSDictionary *properties = CFBridgingRelease(createProperty(
+                    service, CFSTR("DeviceProperties"), kCFAllocatorDefault,
+                    0));
+                NSNumber *value = [properties isKindOfClass:NSDictionary.class]
+                    ? properties[@"ANEDevicePropertyANECPUSubType"] : nil;
+                if ([value isKindOfClass:NSNumber.class]) {
+                    subtype = value.unsignedIntValue;
+                }
+                release(service);
+            }
+        }
+    }
+    if (subtype) return subtype;
+
+    // _ANEDeviceInfo reports the architecture as "h<generation>".
+    dlopen("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/"
+           "AppleNeuralEngine", RTLD_LAZY);
+    Class info = NSClassFromString(@"_ANEDeviceInfo");
+    SEL selector = NSSelectorFromString(@"aneSubType");
+    if ([info respondsToSelector:selector]) {
+        IMP implementation = [info methodForSelector:selector];
+        id value = ((id (*)(id, SEL))implementation)(info, selector);
+        NSString *text = [value isKindOfClass:NSString.class] ?
+            [value lowercaseString] : nil;
+        NSDictionary<NSString *, NSNumber *> *known = @{
+            @"h12": @3, @"h16": @7, @"h17": @9, @"h18": @11,
+        };
+        subtype = known[text ?: @""].unsignedIntValue;
+    }
+    return subtype;
+}
+
+// Locate (bundled, cached or freshly downloaded) the exact-build kernelcache.
+- (NSString *)exactKernelcachePathForMachine:(NSString *)machine
+                                       build:(NSString *)build {
+    NSString *bundled = self.bundledKernelcachePath;
+    if (bundled.length) return bundled;
+    NSURL *cacheURL = self.kernelcacheCacheURL;
+    if (![NSFileManager.defaultManager fileExistsAtPath:cacheURL.path] &&
+        ![self downloadKernelcacheToURL:cacheURL machine:machine build:build]) {
+        return nil;
+    }
+    return cacheURL.path;
+}
+
+// Derive the target profile from the kernelcache. The result is cached per
+// kernelcache file so later launches skip the 80 MiB decode and scan.
+- (BOOL)derivePatchfinderResult:(KPFResult *)result
+                        machine:(NSString *)machine
+                          build:(NSString *)build
+                          error:(NSError **)error {
+    uint64_t start = mach_absolute_time();
+    NSString *path = [self exactKernelcachePathForMachine:machine build:build];
+    if (!path.length) {
+        return [self fail:@"KPF: exact-build kernelcache is unavailable"
+                     code:11 error:error];
+    }
+    NSDictionary *attributes =
+        [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+    NSString *stamp = [NSString stringWithFormat:@"%@|%llu|%.0f|%zu|v3",
+        self.targetIdentifier, attributes.fileSize,
+        attributes.fileModificationDate.timeIntervalSince1970,
+        sizeof(KPFResult)];
+    BOOL useCache = ![NSProcessInfo.processInfo.arguments
+        containsObject:@"--kpf-no-cache"];
+    NSDictionary *cached = useCache ?
+        [NSDictionary dictionaryWithContentsOfURL:self.patchfinderCacheURL] :
+        nil;
+    NSData *blob = cached[@"result"];
+    if ([cached[@"stamp"] isEqualToString:stamp] &&
+        [blob isKindOfClass:NSData.class] &&
+        blob.length == sizeof(KPFResult)) {
+        memcpy(result, blob.bytes, sizeof(KPFResult));
+        [self emit:[NSString stringWithFormat:
+            @"KPF CACHE HIT kernel_uuid=%s elapsed_ms=%llu",
+            result->kernelUUID, ElapsedMilliseconds(start)]];
+        return YES;
+    }
+
+    char reason[256] = "";
+    if (kpf_derive_file(path.fileSystemRepresentation, result, reason,
+                        sizeof reason) != 0) {
+        return [self fail:[NSString stringWithFormat:
+            @"KPF: derivation failed: %s", reason] code:11 error:error];
+    }
+    [@{@"stamp": stamp,
+       @"result": [NSData dataWithBytes:result length:sizeof(KPFResult)]}
+        writeToURL:self.patchfinderCacheURL atomically:YES];
+    [self emit:[NSString stringWithFormat:
+        @"KPF DERIVED kernel_uuid=%s elapsed_ms=%llu", result->kernelUUID,
+        ElapsedMilliseconds(start)]];
+    return YES;
+}
+
+- (void)emitPatchfinderResult:(const KPFResult *)k {
+    [self emit:[NSString stringWithFormat:
+        @"KPF KERNEL base=%@ size=%@ text_exec=%@ host_stats=%s control=%@ data=%@ bulk=%@/%@ ack=%@/%@",
+        Hex64(k->staticKernelBase), Hex64(k->imageSize),
+        Hex64(k->textExecBase), k->hostStatsVariant,
+        Hex64(k->hostVMInfo64ControlBase), Hex64(k->hostVMInfo64DataBase),
+        Hex64(k->bulkReadControlBase), Hex64(k->bulkReadDataBase),
+        Hex64(k->bulkReadAckControlBase), Hex64(k->bulkReadAckDataBase)]];
+    [self emit:[NSString stringWithFormat:
+        @"KPF DATA trace_ring=%@ counter=%@ ring_code_verified=%d scratch=%@ scratch_kind=%s",
+        Hex64(k->traceRingBase), Hex64(k->traceRingCounter),
+        k->traceRingCodeVerified, Hex64(k->scratchBase),
+        kpf_scratch_kind_name(k->scratchKind)]];
+    [self emit:[NSString stringWithFormat:
+        @"KPF ANE %s bindIO=%@ allBinds=%@ traverse=%@ load=%@ frames=0x%x/0x%x table=sp+0x%x",
+        k->aneInterface, Hex64(k->fnPopulateBindIO),
+        Hex64(k->fnPopulateAllIOBinds), Hex64(k->fnTraverse),
+        Hex64(k->fnProgramLoad), k->helperFrameSize, k->mainFrameSize,
+        k->planeTableStackOffset]];
+    [self emit:[NSString stringWithFormat:
+        @"KPF PLANES sink=x%u@%u context=x%u@%u link=0x%x write=x%u@%u this=x%u@%u procedure=x%u@%u caller_procedure=sp+0x%x@%u fp@%u",
+        k->readSinkRegister, k->readSinkLowPlane, k->readContextRegister,
+        k->readContextLowPlane, k->readPostObjectLinkOffset,
+        k->writeRegister, k->writeLowPlane, k->thisRegister, k->thisLowPlane,
+        k->procedureRegister, k->procedureLowPlane,
+        k->callerProcedureStackOffset, k->callerProcedureLowPlane,
+        k->framePointerLowPlane]];
+}
+
+// Select the profile for this machine/build. Builds with a static row keep
+// it (and are cross-checked when their kernelcache is already on disk);
+// every other build is derived by the patchfinder. `--kpf` forces the
+// derived profile even when a static row exists.
+- (BOOL)selectProfileForMachine:(NSString *)machine
+                          build:(NSString *)build
+                          error:(NSError **)error {
+    NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
+    const KRWTargetProfile *staticProfile =
+        KRWTargetProfileFind(machine, build);
+    BOOL force = [arguments containsObject:@"--kpf"];
+    if (staticProfile && !force) {
+        _profile = staticProfile;
+        NSString *path = self.bundledKernelcachePath;
+        if (!path.length &&
+            [NSFileManager.defaultManager
+                fileExistsAtPath:self.kernelcacheCacheURL.path]) {
+            path = self.kernelcacheCacheURL.path;
+        }
+        KPFResult check;
+        NSError *ignored = nil;
+        if (path.length &&
+            [self derivePatchfinderResult:&check machine:machine build:build
+                                    error:&ignored]) {
+            _patchfinder = check;
+            _havePatchfinder = YES;
+            NSString *report = nil;
+            NSUInteger mismatches = KRWTargetProfileCompareWithPatchfinder(
+                staticProfile, &check, &report);
+            [self emit:mismatches ?
+                [NSString stringWithFormat:@"KPF CHECK static row differs: %@",
+                    report] : @"KPF CHECK static row matches the patchfinder"];
+        }
+        self.lastError = @"";
+        return YES;
+    }
+
+    KPFResult derived;
+    if (![self derivePatchfinderResult:&derived machine:machine build:build
+                                 error:error]) return NO;
+    [self emitPatchfinderResult:&derived];
+    _patchfinder = derived;
+    _havePatchfinder = YES;
+
+    uint32_t subtype = staticProfile ? staticProfile->hwxCPUSubtype :
+        self.aneCPUSubtype;
+    KRWCarrierFamily family = KRWCarrierFamilyAutomatic;
+    NSString *carrier = ArgumentValue(arguments, @"--kpf-carrier=");
+    if ([carrier isEqualToString:@"h12"]) family = KRWCarrierFamilyH12;
+    if ([carrier isEqualToString:@"h16"]) family = KRWCarrierFamilyH16;
+    if ([carrier isEqualToString:@"h18"]) family = KRWCarrierFamilyH18;
+    NSString *reason = nil;
+    const KRWTargetProfile *profile = KRWTargetProfileFromPatchfinder(
+        machine, build, &derived, subtype, family, &reason);
+    if (!profile) {
+        return [self fail:[NSString stringWithFormat:
+            @"KPF: derived geometry is not usable: %@", reason ?: @"unknown"]
+                     code:11 error:error];
+    }
+    _profile = profile;
+    _profileIsDerived = YES;
+    [self emit:[NSString stringWithFormat:
+        @"KPF PROFILE %s ane_subtype=%u read=%s zero=%s maps=%u capabilities=0x%llx",
+        profile->identifier, profile->hwxCPUSubtype, profile->readTemplate,
+        profile->zeroTemplate, profile->zeroMapCount,
+        profile->capabilities]];
+    return YES;
+}
+
 - (NSURL *)kernelcacheCacheURL {
     NSURL *caches = [[[NSFileManager defaultManager]
         URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask]
@@ -1036,14 +1333,14 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                                                attributes:nil
                                                     error:nil];
     NSString *name = [NSString stringWithFormat:@"kernelcache.%@.im4p",
-        KRWTargetProfileName(_profile)];
+        self.targetIdentifier];
     return [directory URLByAppendingPathComponent:name];
 }
 
 - (NSString *)bundledKernelcachePath {
     NSArray<NSString *> *names = @[
         [NSString stringWithFormat:@"kernelcache.%@",
-            KRWTargetProfileName(_profile)],
+            self.targetIdentifier],
         @"kernelcache",
     ];
     for (NSString *name in names) {
@@ -1178,6 +1475,9 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         URLForResource:name withExtension:@"hwx"];
     if (!url) url = [NSBundle.mainBundle URLForResource:name withExtension:@"hwx"];
     NSData *data = url ? [NSData dataWithContentsOfURL:url] : nil;
+    // An injected dylib has no bundle resources of its own: the carriers are
+    // linked into its __HWX segment instead (see the Makefile).
+    if (!data) data = KRWEmbeddedTemplate(name);
     if (!data || data.length != length || ![SHA256(data) isEqualToString:expectedSHA]) {
         [self fail:[NSString stringWithFormat:@"template %@ identity mismatch", name]
               code:10 error:error];
@@ -1186,7 +1486,10 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     uint32_t sourceSubtype = Read32(data, 8);
     if (Read32(data, 0) != 0xbeefface || Read32(data, 4) != 0x80 ||
         !_profile->hwxCPUSubtype ||
-        (sourceSubtype != 7 && sourceSubtype != _profile->hwxCPUSubtype)) {
+        // Subtype 3 (H12), 7 (H16) and 11 (H18) carriers are retargeted to
+        // the running ANE; any other source must already be native.
+        (sourceSubtype != 3 && sourceSubtype != 7 && sourceSubtype != 11 &&
+         sourceSubtype != _profile->hwxCPUSubtype)) {
         [self fail:[NSString stringWithFormat:@"template %@ header mismatch", name]
               code:10 error:error];
         return nil;
@@ -1325,11 +1628,9 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     self.staged = NO;
     NSString *machine = SysctlString("hw.machine") ?: @"";
     NSString *build = SysctlString("kern.osversion") ?: @"";
-    _profile = KRWTargetProfileFind(machine, build);
-    if (!_profile) {
-        return [self fail:[NSString stringWithFormat:
-            @"unsupported exact target %@/%@", machine, build]
-                         code:11 error:error];
+    if (!_profile &&
+        ![self selectProfileForMachine:machine build:build error:error]) {
+        return NO;
     }
     [self emit:[NSString stringWithFormat:@"TARGET %@",
         KRWTargetProfileName(_profile)]];
@@ -2963,9 +3264,8 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         // visible. Its hardware-bounded completion window does not apply to
         // the synchronous H12 post-store reject.
         if (_profile->zeroMapCount == 2) {
-            usleep(1200 * 1000);
-            [self emit:[NSString stringWithFormat:
-                @"write64_exact settle_ms=1200 route=%@", route]];
+            [self settleAsyncStores:1200 label:[NSString stringWithFormat:
+                @"write64_exact route=%@", route]];
         }
         [self emit:[NSString stringWithFormat:
             @"write64_exact PASS target=%@ value=%@ route=%@ transient_target_zero=%d total_ms=%llu",
@@ -3096,8 +3396,8 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     // forged end pointer.  Let every control store, especially logVector+0x10,
     // become visible before consuming the graph.
     if (_profile->zeroMapCount == 2) {
-        usleep(1200 * 1000);
-        [self emit:@"EXACT_WRITE CONTROL_SETTLE h18_pre_carrier_ms=1200"];
+        [self settleAsyncStores:1200
+                          label:@"EXACT_WRITE CONTROL_SETTLE h18_pre_carrier"];
     }
 
     if (_exactWriteTemplate.length != 81920 ||
@@ -3135,7 +3435,9 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     // bytes, so the persistent caller-stack overwrite moves back two planes
     // on H18.  The callee-saved x22/x19 lanes remain 97/98 and 103/104.
     const BOOL h18ExactLayout = _profile->zeroMapCount == 2;
-    const uint32_t callerProcedureLowPlane = h18ExactLayout ? 163 : 165;
+    const uint32_t callerProcedureLowPlane =
+        _profile->callerProcedureLowPlane ?
+            _profile->callerProcedureLowPlane : (h18ExactLayout ? 163 : 165);
     const uint32_t callerProcedureHighPlane =
         callerProcedureLowPlane + 1;
     BOOL patched =
@@ -3407,6 +3709,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
 - (BOOL)bootstrapRead64AtAddress:(uint64_t)address
                             value:(uint64_t *)value
                             error:(NSError **)error {
+    [self calibrateStoreVisibilityStandalone];
     uint64_t readStart = mach_absolute_time();
     if (!self.ready && ![self initializeWithError:error]) return NO;
     if (![self prepareReadContextForTarget:address error:error]) return NO;
@@ -3588,10 +3891,37 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     uint64_t preflightMs = ElapsedMilliseconds(preflightStart);
     NSError *transportError = nil;
     uint64_t carrierStart = mach_absolute_time();
+    // The carrier's caller fills the result object at +0x48/+0x90/+0x94 and
+    // clears +0xc1 only after the read store. When any of those lanes moved
+    // away from the frozen baseline, the copyout is complete even though ANE
+    // then rejects the program with a retryable-looking error, so the
+    // transport must not replay the carrier.
+    __block BOOL readStoreObserved = NO;
+    if (!_readPrimeOnly && !h12NativeReadCarrier) {
+        NSData *baseline = relayBefore;
+        _transport.readStoreObservedProbe = ^BOOL {
+            kern_return_t probeReturn = KERN_FAILURE;
+            mach_msg_type_number_t probeCount = 0;
+            NSData *now = HostVMInfo64Copy(1, &probeReturn, &probeCount);
+            if (!now || now.length != baseline.length) return NO;
+            const NSUInteger lanes[] = {0x48, 0x90, 0xc0};
+            for (NSUInteger i = 0; i < sizeof(lanes) / sizeof(lanes[0]); ++i) {
+                if (Read64(now, lanes[i]) != Read64(baseline, lanes[i])) {
+                    readStoreObserved = YES;
+                    return YES;
+                }
+            }
+            return NO;
+        };
+    }
     KRWModelLoadResult *result = [_transport loadModelData:model
         tag:[NSString stringWithFormat:@"read-%016llx", address]
         error:&transportError];
+    _transport.readStoreObservedProbe = nil;
     uint64_t carrierMs = ElapsedMilliseconds(carrierStart);
+    if (readStoreObserved) {
+        [self emit:@"KREAD STORE_OBSERVED carrier retries skipped"];
+    }
 
     kern_return_t copyoutReturn = KERN_FAILURE;
     mach_msg_type_number_t copyoutCount = 0;
@@ -3651,9 +3981,8 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         // first composed restore batch. Waiting before any restore prevents
         // that cleanup from republishing owned relay bytes.
         if (needsAsyncReadSettle) {
-            usleep(900 * 1000);
-            [self emit:[NSString stringWithFormat:
-                @"KREAD RESTORE_SETTLE profile=%s pre_restore_ms=900",
+            [self settleAsyncStores:900 label:[NSString stringWithFormat:
+                @"KREAD RESTORE_SETTLE profile=%s pre_restore",
                 _profile->identifier]];
         }
         for (NSUInteger i = 0;
@@ -3686,9 +4015,8 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         // issued, but +0x48/+0x90 are last and need their own completion
         // window before comparing the frozen snapshot.
         if (needsAsyncReadSettle) {
-            usleep(900 * 1000);
-            [self emit:[NSString stringWithFormat:
-                @"KREAD RESTORE_SETTLE profile=%s post_restore_ms=900",
+            [self settleAsyncStores:900 label:[NSString stringWithFormat:
+                @"KREAD RESTORE_SETTLE profile=%s post_restore",
                 _profile->identifier]];
         }
         relayRestored = HostVMInfo64Copy(1, &hostReturn, &hostCount);
@@ -3891,6 +4219,167 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     return _bulkReadSessionActive;
 }
 
+// Wait out an asynchronous-store window. `milliseconds` is the conservative
+// bound established on hardware whose carrier returns before its final store
+// is visible. Once this device's stores were measured to be visible when the
+// load returns, the wait is skipped; a measured non-zero latency replaces the
+// bound with three times the worst observation.
+- (void)settleAsyncStores:(useconds_t)milliseconds label:(NSString *)label {
+    useconds_t wait = milliseconds;
+    if (_storeVisibilityCalibrated) {
+        if (_storesAreSynchronous) {
+            wait = 0;
+        } else {
+            uint64_t measured = (_storeVisibilityMicroseconds * 3) / 1000 + 20;
+            if (measured < wait) wait = (useconds_t)measured;
+        }
+    }
+    if (wait) usleep(wait * 1000);
+    if (label.length) {
+        [self emit:[NSString stringWithFormat:@"%@ settle_ms=%u bound_ms=%u",
+            label, wait, milliseconds]];
+    }
+}
+
+// Measure how long a carrier store takes to become visible after
+// loadModelData returns. The acknowledgement cache record has just been
+// frozen, so host_statistics64 copies its buffer verbatim and a UINT64_MAX
+// unsigned-max store into that buffer is observable from user space with no
+// further kernel write. The kernel rebuilds the buffer once the record is
+// rearmed at session end, so the probe lanes need no restore.
+- (void)calibrateStoreVisibilityWithFrozenFlavor:(host_flavor_t)flavor
+                                           count:(mach_msg_type_number_t)count
+                                     dataAddress:(uint64_t)dataAddress
+                                          frozen:(NSData *)frozen {
+    if (_storeVisibilityCalibrated ||
+        [NSProcessInfo.processInfo.arguments
+            containsObject:@"--no-store-calibration"]) return;
+    const size_t window = (size_t)count * sizeof(uint32_t);
+    if ((dataAddress & 7) != 0 || window < 24 || frozen.length != window) {
+        return;
+    }
+    const NSUInteger trials = 3;
+    uint64_t worstMicroseconds = 0;
+    NSUInteger worstPolls = 0;
+    NSUInteger completed = 0;
+    for (NSUInteger trial = 0; trial < trials; ++trial) {
+        const size_t offset = window - 8 * (trial + 1);
+        if (Read64(frozen, offset) == UINT64_MAX) continue;
+        KRWModelLoadResult *loadResult = nil;
+        NSError *storeError = nil;
+        if (![self write64MaxAtAddress:dataAddress + offset
+                                 value:UINT64_MAX
+                            loadResult:&loadResult
+                                 error:&storeError]) {
+            self.lastError = @"";
+            return;
+        }
+        const uint64_t start = mach_absolute_time();
+        NSUInteger polls = 0;
+        BOOL visible = NO;
+        uint32_t words[HOST_VM_INFO64_COUNT];
+        while (!visible) {
+            mach_msg_type_number_t got = 0;
+            ++polls;
+            if (HostStatisticsFill(flavor, count, 1, words, &got) ==
+                    KERN_SUCCESS && got == count) {
+                uint64_t value = 0;
+                memcpy(&value, (const uint8_t *)words + offset, 8);
+                visible = value == UINT64_MAX;
+            }
+            if (visible || ElapsedMilliseconds(start) > 3000) break;
+            usleep(200);
+        }
+        [self releaseObservedLoadResult:loadResult phase:@"calibrate"];
+        if (!visible) {
+            [self emit:@"STORE_CALIBRATION inconclusive; keeping conservative waits"];
+            return;
+        }
+        const uint64_t microseconds = polls <= 1 ? 0 :
+            ElapsedNanoseconds(start) / 1000;
+        if (microseconds > worstMicroseconds) worstMicroseconds = microseconds;
+        if (polls > worstPolls) worstPolls = polls;
+        ++completed;
+    }
+    if (completed != trials) return;
+    _storeVisibilityCalibrated = YES;
+    _storesAreSynchronous = worstPolls <= 1;
+    _storeVisibilityMicroseconds = worstMicroseconds;
+    if (_storesAreSynchronous) {
+        [_transport setUnloadDelayMilliseconds:0];
+    } else {
+        NSUInteger delay = (NSUInteger)((worstMicroseconds * 3) / 1000 + 20);
+        [_transport setUnloadDelayMilliseconds:delay];
+    }
+    [self emit:[NSString stringWithFormat:
+        @"STORE_CALIBRATION trials=%lu worst_polls=%lu worst_us=%llu synchronous=%d unload_delay_ms=%lu",
+        (unsigned long)trials, (unsigned long)worstPolls, worstMicroseconds,
+        _storesAreSynchronous,
+        (unsigned long)_transport.unloadDelayMilliseconds]];
+}
+
+// One-time calibration for callers that never open a bulk session. It
+// borrows the acknowledgement cache record just long enough to observe three
+// probe stores, then rearms it so the kernel rebuilds the buffer. Without
+// it, every sealed read and write pays the worst-case unload delay and
+// settle windows meant for hardware whose stores land asynchronously.
+- (void)calibrateStoreVisibilityStandalone {
+    if (_storeVisibilityCalibrated || _storeCalibrationAttempted ||
+        !_profileIsDerived || _bulkReadSessionActive || !self.ready ||
+        !(self.capabilities & KRWCapabilityArbitraryMappedWrite) ||
+        _profile->bulkReadAckControlBase == 0 ||
+        _profile->bulkReadAckDataBase == 0 ||
+        _profile->bulkReadAckCount == 0 ||
+        _profile->bulkReadAckCount > HOST_VM_INFO64_COUNT ||
+        [NSProcessInfo.processInfo.arguments
+            containsObject:@"--no-store-calibration"]) return;
+    _storeCalibrationAttempted = YES;
+
+    uint64_t control = 0, data = 0, imageEnd = 0;
+    const size_t window =
+        (size_t)_profile->bulkReadAckCount * sizeof(uint32_t);
+    if (__builtin_add_overflow(_profile->bulkReadAckControlBase, self.slide,
+                               &control) ||
+        __builtin_add_overflow(_profile->bulkReadAckDataBase, self.slide,
+                               &data) ||
+        __builtin_add_overflow(self.runtimeKernelBase, _profile->imageSize,
+                               &imageEnd) ||
+        control < self.runtimeKernelBase || control + 0x28 > imageEnd ||
+        data < self.runtimeKernelBase || data + window > imageEnd) return;
+
+    kern_return_t hostReturn = KERN_FAILURE;
+    mach_msg_type_number_t hostCount = 0;
+    NSData *prime = HostStatisticsCacheCopy(
+        _profile->bulkReadAckFlavor, _profile->bulkReadAckCount,
+        kHostVMInfo64PrimeCalls, &hostReturn, &hostCount);
+    if (!prime || prime.length != window) return;
+
+    uint64_t start = mach_absolute_time();
+    NSError *ignored = nil;
+    BOOL frozen = [self write64MaxAtAddress:control value:UINT64_MAX
+                                      error:&ignored] &&
+        [self write64MaxAtAddress:control + 8 value:0x100 error:&ignored];
+    NSData *snapshot = frozen ? HostStatisticsCacheCopy(
+        _profile->bulkReadAckFlavor, _profile->bulkReadAckCount, 1,
+        &hostReturn, &hostCount) : nil;
+    if (snapshot.length == window) {
+        [self calibrateStoreVisibilityWithFrozenFlavor:
+                _profile->bulkReadAckFlavor
+                                                 count:_profile->bulkReadAckCount
+                                           dataAddress:data
+                                                frozen:snapshot];
+    }
+    // Rearm even after a partial freeze: a zeroed record is the kernel's
+    // normal "recompute on next query" state.
+    BOOL rearmed = [self zero64AtAddress:control + 8 error:&ignored];
+    rearmed = [self zero64AtAddress:control error:&ignored] && rearmed;
+    self.lastError = @"";
+    [self emit:[NSString stringWithFormat:
+        @"STORE_CALIBRATION standalone frozen=%d rearmed=%d calibrated=%d elapsed_ms=%llu",
+        frozen, rearmed, _storeVisibilityCalibrated,
+        ElapsedMilliseconds(start)]];
+}
+
 - (BOOL)beginBulkReadSessionWithError:(NSError **)error {
     if (_bulkReadSessionActive) {
         return [self fail:@"a bulk kernel read session is already open"
@@ -4013,6 +4502,18 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                          code:84 error:error];
     }
 
+    [self calibrateStoreVisibilityWithFrozenFlavor:_profile->bulkReadAckFlavor
+                                             count:_profile->bulkReadAckCount
+                                       dataAddress:ackOriginalData
+                                            frozen:ackFrozen];
+    if (_storesAreSynchronous && !_bulkReadBufferedLogging) {
+        // Every later setup store is now released as soon as it returns, so
+        // the per-line durable journal is the dominant cost. Buffer it the
+        // same way the open session does; failures flush it.
+        [_transport beginBufferedJournal];
+        _bulkReadBufferedLogging = YES;
+    }
+
     _bulkReadAckPointerUncertain = YES;
     KRWModelLoadResult *ackZeroResult = nil;
     KRWModelLoadResult *ackMaxResult = nil;
@@ -4133,8 +4634,10 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         @"KBULK BEGIN control=%@ data=%@ flavor=%u count=%u window=0x%lx ack=1",
         Hex64(control), Hex64(originalData), _profile->bulkReadFlavor,
         _profile->bulkReadCount, (unsigned long)windowSize]];
-    [_transport beginBufferedJournal];
-    _bulkReadBufferedLogging = YES;
+    if (!_bulkReadBufferedLogging) {
+        [_transport beginBufferedJournal];
+        _bulkReadBufferedLogging = YES;
+    }
     return YES;
 }
 
@@ -5891,9 +6394,9 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                                            loadResult:&ackRestoreMax
                                                 error:&restoreError];
             if (ackRestored && _profile->zeroMapCount == 2) {
-                // This cache cannot acknowledge its own pointer. Only H18's
-                // asynchronous carrier needs the measured visibility bound.
-                usleep(1200 * 1000);
+                // This cache cannot acknowledge its own pointer. Only an
+                // asynchronous carrier needs the visibility bound.
+                [self settleAsyncStores:1200 label:@"KBULK ACK_RESTORE"];
             }
         } else if (UsesComposedExactWrite(_profile) &&
                    _profile->zeroMapCount == 1) {
@@ -6020,6 +6523,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                       size:(size_t)size
                      error:(NSError **)error {
     if (size == 0) return YES;
+    [self calibrateStoreVisibilityStandalone];
     uint64_t cleanReadStart = mach_absolute_time();
     uint64_t end = 0;
     if (!output || !IsCanonicalKernelAddress(address) ||
@@ -6073,6 +6577,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                       input:(const void *)input
                        size:(size_t)size
                       error:(NSError **)error {
+    [self calibrateStoreVisibilityStandalone];
     if (size == 0) return YES;
     if (!(self.capabilities & KRWCapabilityArbitraryMappedWrite)) {
         return [self fail:

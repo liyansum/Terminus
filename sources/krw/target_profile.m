@@ -1,6 +1,7 @@
 #import "target_profile.h"
 
 #import "krw.h"
+#import "kpf.h"
 
 // Exact-build profiles only. A new entry is generated and validated off-device;
 // the app never guesses kernel addresses on an unknown target.
@@ -526,76 +527,6 @@ static const KRWTargetProfile kProfiles[] = {
             "2b75edc7f48c90260ede274c2934d835d4e3f9b918fd11e82a9aca9c5af44d63",
         .zeroMapCount = 1,
     },
-    {
-        // iPhone 15 Pro / A16 (iPhone15,2) on 27.0.1 (24A446).
-        // Kernel addresses were derived with tools/target_profile.py from the
-        // exact 24A446 iPhone15,2 kernelcache. ANE geometry (hwx subtype 3,
-        // planes 235/236 and 91/92, h12 templates) is initially assumed to
-        // match the iPhone12,8 H12 family and must be validated on device.
-        .identifier = "iphone15,2-24A446",
-        .machine = "iPhone15,2",
-        .build = "24A446",
-        .capabilities = KRWCapabilityBootKCRead |
-            KRWCapabilityBootKCWrite |
-            KRWCapabilityUnalignedBufferIO |
-            KRWCapabilityExactRelayRestore |
-            KRWCapabilityTransientZeroWrite |
-            KRWCapabilityArbitraryMappedRead |
-            KRWCapabilityArbitraryMappedWrite |
-            KRWCapabilityCrossQwordIO |
-            KRWCapabilityCrossPageIO |
-            KRWCapabilityNeighborPreserving |
-            KRWCapabilityPersistentLifecycle,
-        .staticKernelBase = 0xfffffff00700c000ULL,
-        .imageSize = 0x3e9c000ULL,
-        .traceRingBase = 0xfffffff00ae66050ULL,
-        .traceRingCounter = 0xfffffff00ae7e050ULL,
-        // __bss ends at 0xfffffff00ad6ce48; the writable __DATA segment ends
-        // at 0xfffffff00ad70000, leaving a page-aligned 0x3000 scratch tail.
-        .scratchBase = 0xfffffff00ad6d000ULL,
-        .scratchSize = 0x3000ULL,
-        .textExecBase = 0xfffffff00a164000ULL,
-        .textExecProbeSize = 0x100000ULL,
-        .hostVMInfo64ControlBase = 0xfffffff00aca00f0ULL,
-        .hostVMInfo64DataBase = 0xfffffff00ad2d650ULL,
-        .hostVMInfo64Size = 0x1a0,
-        // Bulk trace caches sit at the same fixed offsets from the host VM
-        // info64 pair as on every other profiled build (control+0x28/+0xf0,
-        // data+0x1a0/+0x29c; flavor-3 count-4 primary, flavor-5 count-12 ack).
-        .bulkReadControlBase = 0xfffffff00aca01e0ULL,
-        .bulkReadDataBase = 0xfffffff00ad2d8ecULL,
-        .bulkReadFlavor = 3,
-        .bulkReadCount = 4,
-        .bulkReadAckControlBase = 0xfffffff00aca0118ULL,
-        .bulkReadAckDataBase = 0xfffffff00ad2d7f0ULL,
-        .bulkReadAckFlavor = 5,
-        .bulkReadAckCount = 12,
-        .readPostObjectLinkOffset = 0,
-        .readSinkLowPlane = 235,
-        .readSinkHighPlane = 236,
-        .hwxCPUSubtype = 3,
-        .readTemplate = "read_h12_template",
-        .readTemplateSize = 65536,
-        .readTemplateSHA256 =
-            "d877368e572f5f2fb95f4a4597ad199b2cae84e4f7d574418e3272fc045bd20b",
-        .writeTemplate = "write_max_template",
-        .writeTemplateSize = 81920,
-        .writeTemplateSHA256 =
-            "e42142a4703dc6f575eda8ce3b3044a77a4b35b51b22a731455c3585d188e280",
-        .writeLowPlane = 91,
-        .writeHighPlane = 92,
-        .exactBindVectorOffset = 0x160,
-        .exactWriteTemplate = "write_exact6_template",
-        .exactWriteTemplateSize = 81920,
-        .exactWriteTemplateSHA256 =
-            "8c176a4379c7c7ad30558ba5452c3f1f573f7b3bb430ddff48ae14a08cc8b636",
-        .zeroTemplate = "zero_h12_template",
-        .zeroTemplateSize = 65536,
-        .zeroTemplateSHA256 =
-            "f2bd0dbb4838a10763c8ba381cbedc551528b7c7dc40f285e0e1fd6e2fad16dc",
-        .zeroMapCount = 1,
-    },
-
 };
 
 const KRWTargetProfile *KRWTargetProfileFind(NSString *machine,
@@ -612,4 +543,202 @@ const KRWTargetProfile *KRWTargetProfileFind(NSString *machine,
 
 NSString *KRWTargetProfileName(const KRWTargetProfile *profile) {
     return profile ? @(profile->identifier) : @"unsupported";
+}
+
+NSString *KRWTargetIdentifier(NSString *machine, NSString *build) {
+    return [NSString stringWithFormat:@"%@-%@", machine.lowercaseString ?: @"",
+        build ?: @""];
+}
+
+static const uint64_t kFullCapabilities =
+    KRWCapabilityBootKCRead | KRWCapabilityBootKCWrite |
+    KRWCapabilityUnalignedBufferIO | KRWCapabilityExactRelayRestore |
+    KRWCapabilityArbitraryMappedRead | KRWCapabilityArbitraryMappedWrite |
+    KRWCapabilityCrossQwordIO | KRWCapabilityCrossPageIO |
+    KRWCapabilityNeighborPreserving | KRWCapabilityPersistentLifecycle;
+
+const KRWTargetProfile *KRWTargetProfileFromPatchfinder(
+    NSString *machine, NSString *build, const void *patchfinderResult,
+    uint32_t hwxCPUSubtype, KRWCarrierFamily family, NSString **reason) {
+    const KPFResult *k = patchfinderResult;
+    NSString *why = nil;
+    if (!k || !machine.length || !build.length) {
+        why = @"missing patchfinder input";
+    } else if (!hwxCPUSubtype) {
+        why = @"ANE CPU subtype is unknown";
+    // The bundled carriers hard-code these lanes; the patchfinder proves the
+    // running build still has them there.
+    } else if (k->readContextLowPlane != 251) {
+        why = [NSString stringWithFormat:@"read context plane %u != 251",
+            k->readContextLowPlane];
+    } else if (k->thisLowPlane != 97 || k->procedureLowPlane != 103 ||
+               k->framePointerLowPlane != 105) {
+        why = [NSString stringWithFormat:
+            @"carrier lanes moved (this=%u procedure=%u fp=%u)",
+            k->thisLowPlane, k->procedureLowPlane, k->framePointerLowPlane];
+    } else if (k->readSinkLowPlane != 235 && k->readSinkLowPlane != 237) {
+        why = [NSString stringWithFormat:@"unsupported read sink plane %u",
+            k->readSinkLowPlane];
+    } else if (k->callerProcedureLowPlane != 163 &&
+               k->callerProcedureLowPlane != 165) {
+        why = [NSString stringWithFormat:
+            @"unsupported caller procedure plane %u",
+            k->callerProcedureLowPlane];
+    } else if (k->writeLowPlane < 85 || k->writeLowPlane > 103) {
+        why = [NSString stringWithFormat:@"unsupported write plane %u",
+            k->writeLowPlane];
+    }
+    if (why) {
+        if (reason) *reason = why;
+        return NULL;
+    }
+
+    if (family == KRWCarrierFamilyAutomatic) {
+        // AppleH11ANEInterface devices (A13 through A16, M1, M2) share the
+        // driver the native H12 carriers were built against. On the H16
+        // interface, subtype 7 takes the single-map carrier; subtype 9
+        // (H17, M5) was measured to complete carrier loads the way H18
+        // does, so everything newer takes the two-map carrier.
+        if (strstr(k->aneInterface, "AppleH11ANEInterface")) {
+            family = KRWCarrierFamilyH12;
+        } else {
+            family = hwxCPUSubtype == 7 ? KRWCarrierFamilyH16 :
+                KRWCarrierFamilyH18;
+        }
+    }
+
+    KRWTargetProfile *p = calloc(1, sizeof *p);
+    if (!p) return NULL;
+    p->identifier = strdup(KRWTargetIdentifier(machine, build).UTF8String);
+    p->machine = strdup(machine.UTF8String);
+    p->build = strdup(build.UTF8String);
+    p->staticKernelBase = k->staticKernelBase;
+    p->imageSize = k->imageSize;
+    p->traceRingBase = k->traceRingBase;
+    p->traceRingCounter = k->traceRingCounter;
+    p->scratchBase = k->scratchBase;
+    p->scratchSize = k->scratchSize;
+    p->textExecBase = k->textExecBase;
+    p->textExecProbeSize = k->textExecProbeSize;
+    p->hostVMInfo64ControlBase = k->hostVMInfo64ControlBase;
+    p->hostVMInfo64DataBase = k->hostVMInfo64DataBase;
+    p->hostVMInfo64Size = 0x1a0;
+    p->bulkReadControlBase = k->bulkReadControlBase;
+    p->bulkReadDataBase = k->bulkReadDataBase;
+    p->bulkReadFlavor = k->bulkReadFlavor;
+    p->bulkReadCount = k->bulkReadCount;
+    p->bulkReadAckControlBase = k->bulkReadAckControlBase;
+    p->bulkReadAckDataBase = k->bulkReadAckDataBase;
+    p->bulkReadAckFlavor = k->bulkReadAckFlavor;
+    p->bulkReadAckCount = k->bulkReadAckCount;
+    p->readPostObjectLinkOffset = k->readPostObjectLinkOffset;
+    p->readSinkLowPlane = k->readSinkLowPlane;
+    p->readSinkHighPlane = k->readSinkLowPlane + 1;
+    p->hwxCPUSubtype = hwxCPUSubtype;
+    p->writeLowPlane = k->writeLowPlane;
+    p->writeHighPlane = k->writeLowPlane + 1;
+    p->exactBindVectorOffset = 0x160;
+    p->callerProcedureLowPlane = k->callerProcedureLowPlane;
+
+    p->writeTemplate = "write_max_template";
+    p->writeTemplateSize = 81920;
+    p->writeTemplateSHA256 =
+        "e42142a4703dc6f575eda8ce3b3044a77a4b35b51b22a731455c3585d188e280";
+    p->exactWriteTemplate = "write_exact6_template";
+    p->exactWriteTemplateSize = 81920;
+    p->exactWriteTemplateSHA256 =
+        "8c176a4379c7c7ad30558ba5452c3f1f573f7b3bb430ddff48ae14a08cc8b636";
+    if (family == KRWCarrierFamilyH12) {
+        p->readTemplate = "read_h12_template";
+        p->readTemplateSHA256 =
+            "d877368e572f5f2fb95f4a4597ad199b2cae84e4f7d574418e3272fc045bd20b";
+    } else {
+        p->readTemplate = "read_template";
+        p->readTemplateSHA256 =
+            "40105d616b233d7cc629b5ab58f213d419ae00c2840d3d5771ce337b08cb1e24";
+    }
+    p->readTemplateSize = 65536;
+    switch (family) {
+    case KRWCarrierFamilyH12:
+        p->zeroTemplate = "zero_h12_template";
+        p->zeroTemplateSize = 65536;
+        p->zeroTemplateSHA256 =
+            "f2bd0dbb4838a10763c8ba381cbedc551528b7c7dc40f285e0e1fd6e2fad16dc";
+        p->zeroMapCount = 1;
+        p->capabilities = kFullCapabilities | KRWCapabilityTransientZeroWrite;
+        break;
+    case KRWCarrierFamilyH18:
+        p->zeroTemplate = "zero_h18_template";
+        p->zeroTemplateSize = 81920;
+        p->zeroTemplateSHA256 =
+            "c12e9328a4a7a0c16a402ad9a9706ba77c3a480853ebaab8f4db116c8747b83d";
+        p->zeroMapCount = 2;
+        p->capabilities = kFullCapabilities | KRWCapabilityTransientZeroWrite;
+        break;
+    default:
+        p->zeroTemplate = "zero_template";
+        p->zeroTemplateSize = 65536;
+        p->zeroTemplateSHA256 =
+            "2b75edc7f48c90260ede274c2934d835d4e3f9b918fd11e82a9aca9c5af44d63";
+        p->zeroMapCount = 1;
+        p->capabilities = kFullCapabilities | KRWCapabilityNoTargetZero;
+        break;
+    }
+    if (!p->bulkReadControlBase) {
+        p->bulkReadFlavor = p->bulkReadCount = 0;
+        p->bulkReadAckFlavor = p->bulkReadAckCount = 0;
+    }
+    return p;
+}
+
+NSUInteger KRWTargetProfileCompareWithPatchfinder(
+    const KRWTargetProfile *profile, const void *patchfinderResult,
+    NSString **report) {
+    const KPFResult *k = patchfinderResult;
+    NSMutableArray<NSString *> *diffs = [NSMutableArray array];
+    if (!profile || !k) {
+        if (report) *report = @"missing input";
+        return 1;
+    }
+#define KRW_COMPARE(label, staticValue, derivedValue) \
+    do { \
+        uint64_t a = (uint64_t)(staticValue), b = (uint64_t)(derivedValue); \
+        if (a != b) [diffs addObject:[NSString stringWithFormat: \
+            @"%s static=0x%llx kpf=0x%llx", label, a, b]]; \
+    } while (0)
+    KRW_COMPARE("static_base", profile->staticKernelBase, k->staticKernelBase);
+    KRW_COMPARE("image_size", profile->imageSize, k->imageSize);
+    KRW_COMPARE("text_exec", profile->textExecBase, k->textExecBase);
+    KRW_COMPARE("host_control", profile->hostVMInfo64ControlBase,
+                k->hostVMInfo64ControlBase);
+    KRW_COMPARE("host_data", profile->hostVMInfo64DataBase,
+                k->hostVMInfo64DataBase);
+    if (profile->bulkReadControlBase) {
+        KRW_COMPARE("bulk_control", profile->bulkReadControlBase,
+                    k->bulkReadControlBase);
+        KRW_COMPARE("bulk_data", profile->bulkReadDataBase,
+                    k->bulkReadDataBase);
+        KRW_COMPARE("ack_control", profile->bulkReadAckControlBase,
+                    k->bulkReadAckControlBase);
+        KRW_COMPARE("ack_data", profile->bulkReadAckDataBase,
+                    k->bulkReadAckDataBase);
+    }
+    KRW_COMPARE("trace_ring", profile->traceRingBase, k->traceRingBase);
+    KRW_COMPARE("trace_counter", profile->traceRingCounter,
+                k->traceRingCounter);
+    KRW_COMPARE("scratch", profile->scratchBase, k->scratchBase);
+    KRW_COMPARE("read_sink_plane", profile->readSinkLowPlane,
+                k->readSinkLowPlane);
+    KRW_COMPARE("post_link", profile->readPostObjectLinkOffset,
+                k->readPostObjectLinkOffset);
+    if (profile->writeLowPlane) {
+        KRW_COMPARE("write_plane", profile->writeLowPlane, k->writeLowPlane);
+        KRW_COMPARE("caller_procedure_plane",
+                    profile->callerProcedureLowPlane ?:
+                        (profile->zeroMapCount == 2 ? 163 : 165),
+                    k->callerProcedureLowPlane);
+    }
+#undef KRW_COMPARE
+    if (report) *report = [diffs componentsJoinedByString:@"; "];
+    return diffs.count;
 }

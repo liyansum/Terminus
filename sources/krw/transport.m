@@ -5,6 +5,7 @@
 #import <fcntl.h>
 #import <mach/mach_time.h>
 #import <objc/message.h>
+#import <stdatomic.h>
 #import <stdio.h>
 #import <sys/sysctl.h>
 #import <unistd.h>
@@ -14,6 +15,7 @@ static const NSUInteger KRWLoadRetryLimit = 5;
 static const NSUInteger KRWPendingUnloadHighWater = 4;
 static const useconds_t KRWLoadRetryDelayUS = 400 * 1000;
 static const int64_t KRWUnloadDelayNS = 1500 * NSEC_PER_MSEC;
+static _Atomic int64_t gKRWUnloadDelayNS = 1500 * NSEC_PER_MSEC;
 static const NSTimeInterval KRWLoadAdmissionTimeout = 30.0;
 static const NSTimeInterval KRWCloneLoadTimeout = 60.0;
 static BOOL gKRWLoadJournalBuffered = NO;
@@ -460,6 +462,16 @@ static BOOL KRWDirectLoadClonedModel(
     return _qos;
 }
 
+- (void)setUnloadDelayMilliseconds:(NSUInteger)milliseconds {
+    int64_t delay = (int64_t)milliseconds * (int64_t)NSEC_PER_MSEC;
+    if (delay > KRWUnloadDelayNS) delay = KRWUnloadDelayNS;
+    atomic_store(&gKRWUnloadDelayNS, delay);
+}
+
+- (NSUInteger)unloadDelayMilliseconds {
+    return (NSUInteger)(atomic_load(&gKRWUnloadDelayNS) / NSEC_PER_MSEC);
+}
+
 - (void)beginBufferedJournal {
     NSLock *lock = KRWLoadJournalLock();
     [lock lock];
@@ -701,10 +713,17 @@ static BOOL KRWDirectLoadClonedModel(
     // Unobserved callers keep the conservative, device-bounded fallback.
     // A caller that has synchronously observed its exact mapped store may ask
     // for immediate teardown through acknowledgeObservedLoadResult:error:.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, KRWUnloadDelayNS),
-                   _cleanupQueue, ^{
-        [self performUnloadTicket:ticket reason:@"visibility-timeout"];
-    });
+    int64_t delay = atomic_load(&gKRWUnloadDelayNS);
+    if (delay <= 0) {
+        dispatch_async(_cleanupQueue, ^{
+            [self performUnloadTicket:ticket reason:@"synchronous-store"];
+        });
+    } else {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay),
+                       _cleanupQueue, ^{
+            [self performUnloadTicket:ticket reason:@"visibility-timeout"];
+        });
+    }
     return ticket;
 }
 
@@ -1196,6 +1215,14 @@ static BOOL KRWDirectLoadClonedModel(
                 if (loaded || caught ||
                     !KRWIsTransientResourceError(loadError) ||
                     attempt == KRWLoadRetryLimit) {
+                    break;
+                }
+                BOOL (^storeProbe)(void) = self.readStoreObservedProbe;
+                if (storeProbe && [tag hasPrefix:@"read-"] && storeProbe()) {
+                    KRWAppendLoadJournal([NSString stringWithFormat:
+                        @"READ_STORE_OBSERVED seq=%lu attempt=%lu tag=%@ retries_skipped=%lu",
+                        (unsigned long)_sequence, (unsigned long)attempt, tag,
+                        (unsigned long)(KRWLoadRetryLimit - attempt)]);
                     break;
                 }
                 KRWAppendLoadJournal([NSString stringWithFormat:

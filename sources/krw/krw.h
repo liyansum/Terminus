@@ -61,6 +61,19 @@ typedef struct {
 /// Public buffer reads and writes then use the socket in chunks of at most
 /// eight bytes, with write readback and rollback on failure.
 FOUNDATION_EXPORT int krw_init(krw_log_block_t _Nullable logger);
+
+/// Unslid process/sandbox layout derived by the kernel patchfinder for the
+/// running build. Add KRWInfo.kernelSlide to `allproc`.
+typedef struct {
+    uint64_t allproc;
+    uint32_t procPidOffset;
+    uint32_t procROOffset;
+    uint32_t procROCredOffset;
+    uint32_t credLabelOffset;
+    uint32_t labelSandboxOffset;
+} KRWProcessLayout;
+/// NO when the patchfinder has not run or did not find the layout.
+FOUNDATION_EXPORT BOOL krw_process_layout(KRWProcessLayout *layout);
 FOUNDATION_EXPORT int krw_deinit(void);
 FOUNDATION_EXPORT int krw_kreadbuf(uint64_t kaddr,
                                    void *output,
