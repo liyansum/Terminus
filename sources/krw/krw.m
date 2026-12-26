@@ -830,6 +830,7 @@ static BOOL RelayBytesEqual(NSData *left, NSData *right,
     uint64_t _readContextEnvelope;
     BOOL _bootstrapRestoreOnly;
     BOOL _allowCompletedExactLoad;
+    BOOL _ackDiagDumped;
     BOOL _readPrimeOnly;
     BOOL _diagnosticReadPoison;
     BOOL _kaslrOnly;
@@ -4557,6 +4558,27 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         redirected = [self copyBulkReadAcknowledgedPointer:&observedPointer
                                                      error:&ackError];
         if (redirected && observedPointer != originalData) {
+            // A16 passive carrier: retry the same pointer field with the exact
+            // write template before concluding the redirect did not take.
+            NSError *exactAckError = nil;
+            if ([self write64ExactAtAddress:ackControl + 0x18
+                                      value:primaryPointerField
+                                      error:&exactAckError]) {
+                uint64_t afterExact = 0;
+                if ([self copyBulkReadAcknowledgedPointer:&afterExact
+                                                     error:&ackError]) {
+                    [self emit:[NSString stringWithFormat:
+                        @"KBULK ACKDIAG exact write observed=%@",
+                        Hex64(afterExact)]];
+                    observedPointer = afterExact;
+                }
+            } else {
+                [self emit:[NSString stringWithFormat:
+                    @"KBULK ACKDIAG exact write failed: %@",
+                    exactAckError.localizedDescription ?: @"unknown"]];
+            }
+        }
+        if (redirected && observedPointer != originalData) {
             // A previously interrupted session (or a different kernel state)
             // can leave the primary cache pointed somewhere other than the
             // profile's data base.  Adopt the observed pointer as this
@@ -4682,6 +4704,16 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     }
     uint64_t observed = 0;
     memcpy(&observed, snapshot.bytes, sizeof(observed));
+    if (!_ackDiagDumped && snapshot.length >= 32) {
+        _ackDiagDumped = YES;
+        uint64_t q1 = 0, q2 = 0, q3 = 0;
+        memcpy(&q1, (const uint8_t *)snapshot.bytes + 8, 8);
+        memcpy(&q2, (const uint8_t *)snapshot.bytes + 16, 8);
+        memcpy(&q3, (const uint8_t *)snapshot.bytes + 24, 8);
+        [self emit:[NSString stringWithFormat:
+            @"KBULK ACKDIAG q0=%@ q1=%@ q2=%@ q3=%@",
+            Hex64(observed), Hex64(q1), Hex64(q2), Hex64(q3)]];
+    }
     if (value) *value = observed;
     return YES;
 }
